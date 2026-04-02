@@ -30,14 +30,24 @@ const {
   createMessage,
   getConversations,
 } = require("./db");
+const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
 const PORT = Number.parseInt(process.env.PORT || "5000", 10);
+const HOST = "0.0.0.0";
 const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || `http://localhost:${PORT}`;
+const DB_BOOT_RETRIES = Math.max(1, Number.parseInt(process.env.DB_BOOT_RETRIES || "20", 10));
+const DB_BOOT_DELAY_MS = Math.max(1000, Number.parseInt(process.env.DB_BOOT_DELAY_MS || "5000", 10));
 const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
+
+const state = {
+  ready: false,
+  booting: false,
+  lastError: null,
+};
 
 app.use(cors({
   origin(origin, callback) {
@@ -53,8 +63,25 @@ app.use(cors({
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true });
+  const status = state.ready ? 200 : 503;
+  res.status(status).json({
+    ok: state.ready,
+    booting: state.booting,
+    uptime: process.uptime(),
+    database: state.ready ? "ready" : "starting",
+    error: state.lastError ? state.lastError.message : null,
+  });
 });
+
+function requireReady(req, res, next) {
+  if (state.ready) {
+    return next();
+  }
+
+  return res.status(503).json({
+    message: "Service is starting up. Please retry shortly.",
+  });
+}
 
 const uploadDir = path.join(__dirname, "uploads");
 if (!fs.existsSync(uploadDir)) {
@@ -68,6 +95,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({ storage });
 app.use("/uploads", express.static(uploadDir));
+app.use("/api", requireReady);
 
 const messageStreams = new Map();
 
@@ -90,10 +118,11 @@ async function requireAuth(req, res, next) {
     if (!user) {
       return res.status(401).json({ message: "Unauthorized" });
     }
+
     req.user = user;
     return next();
   } catch (error) {
-    console.error(error);
+    console.error("[auth] Failed to authenticate request:", error);
     return res.status(500).json({ message: "Authentication failed" });
   }
 }
@@ -102,12 +131,14 @@ function addMessageStream(userId, stream) {
   if (!messageStreams.has(userId)) {
     messageStreams.set(userId, new Set());
   }
+
   messageStreams.get(userId).add(stream);
 }
 
 function removeMessageStream(userId, stream) {
   const streams = messageStreams.get(userId);
   if (!streams) return;
+
   streams.delete(stream);
   if (streams.size === 0) {
     messageStreams.delete(userId);
@@ -122,6 +153,7 @@ function sendSseEvent(stream, event, payload) {
 async function broadcastConversationUpdate(userId) {
   const streams = messageStreams.get(userId);
   if (!streams) return;
+
   const payload = await getConversations(userId);
   streams.forEach((stream) => sendSseEvent(stream, "conversations", payload));
 }
@@ -148,6 +180,7 @@ app.post("/api/auth/signup", async (req, res) => {
 
     const normalizedEmail = String(email).toLowerCase().trim();
     const normalizedUsername = String(username).trim().toLowerCase();
+
     if (await userExists(normalizedUsername, normalizedEmail)) {
       return res.status(400).json({ message: "User already exists" });
     }
@@ -164,7 +197,7 @@ app.post("/api/auth/signup", async (req, res) => {
 
     return res.json({ token: user._id, user });
   } catch (error) {
-    console.error(error);
+    console.error("[auth] Signup failed:", error);
     return res.status(500).json({ message: "Signup failed" });
   }
 });
@@ -173,6 +206,7 @@ app.post("/api/auth/login", async (req, res) => {
   try {
     const { email, password } = req.body;
     const user = await findUserByEmail(String(email).toLowerCase().trim());
+
     if (!user || !(await bcrypt.compare(password, user.password))) {
       return res.status(400).json({ message: "Invalid email or password" });
     }
@@ -180,7 +214,7 @@ app.post("/api/auth/login", async (req, res) => {
     await markUserOnline(user._id);
     return res.json({ token: user._id, user: await fetchPublicUserById(user._id) });
   } catch (error) {
-    console.error(error);
+    console.error("[auth] Login failed:", error);
     return res.status(500).json({ message: "Login failed" });
   }
 });
@@ -193,7 +227,7 @@ app.put("/api/auth/profile", requireAuth, async (req, res) => {
   try {
     res.json(await updateUserProfile(req.user._id, req.body));
   } catch (error) {
-    console.error(error);
+    console.error("[profile] Update failed:", error);
     res.status(500).json({ message: "Profile update failed" });
   }
 });
@@ -244,7 +278,7 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
 
     res.json(await createPost({ authorId: req.user._id, caption, media }));
   } catch (error) {
-    console.error(error);
+    console.error("[posts] Create failed:", error);
     res.status(500).json({ message: "Post creation failed" });
   }
 });
@@ -302,17 +336,64 @@ app.post("/api/messages/:userId", requireAuth, async (req, res) => {
   res.json(message);
 });
 
-async function start() {
-  try {
-    await ensureDatabaseConnection();
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`Backend running on ${API_BASE_URL}`);
-    });
-  } catch (error) {
-    console.error("Failed to start backend:", error);
-    process.exit(1);
+async function bootstrapDatabase() {
+  state.booting = true;
+  state.ready = false;
+  state.lastError = null;
+
+  for (let attempt = 1; attempt <= DB_BOOT_RETRIES; attempt += 1) {
+    try {
+      console.log(`[startup] Database bootstrap attempt ${attempt}/${DB_BOOT_RETRIES}`);
+      await ensureDatabaseConnection();
+      await runMigrationsWithRetry({ retries: 1 });
+      state.ready = true;
+      state.booting = false;
+      state.lastError = null;
+      console.log("[startup] Database connection established and migrations completed");
+      return;
+    } catch (error) {
+      state.lastError = error;
+      console.error(`[startup] Bootstrap attempt ${attempt} failed:`, error);
+
+      if (attempt < DB_BOOT_RETRIES) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, DB_BOOT_DELAY_MS);
+        });
+      }
+    }
   }
+
+  state.booting = false;
+  console.error("[startup] Exhausted database bootstrap retries. Service will stay up and report unhealthy until the next restart.");
 }
 
-start();
+async function start() {
+  console.log("[startup] Starting backend", {
+    port: PORT,
+    host: HOST,
+    apiBaseUrl: API_BASE_URL,
+    hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
+    corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
+  });
 
+  app.listen(process.env.PORT || 5000, HOST, () => {
+    console.log(`[startup] HTTP server listening on ${HOST}:${process.env.PORT || 5000}`);
+  });
+
+  bootstrapDatabase().catch((error) => {
+    state.ready = false;
+    state.booting = false;
+    state.lastError = error;
+    console.error("[startup] Unhandled bootstrap failure:", error);
+  });
+}
+
+process.on("unhandledRejection", (error) => {
+  console.error("[process] Unhandled promise rejection:", error);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("[process] Uncaught exception:", error);
+});
+
+start();

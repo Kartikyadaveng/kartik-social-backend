@@ -2,7 +2,7 @@
   "scripts": {
     "migrate": "node migrate.js",
     "start": "node server.js",
-    "start:prod": "npm run migrate && node server.js"
+    "start:prod": "node server.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

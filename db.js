@@ -446,6 +446,7 @@ async function getConversations(userId, client = pool) {
   })));
 }
 module.exports = {
+  pool,
   ensureDatabaseConnection,
   createPlaceholderImage,
   fetchUserById,

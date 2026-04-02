@@ -1,15 +1,16 @@
 require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
-const { Pool } = require("pg");
+const { pool } = require("./db");
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5432/kartik_social",
-  ssl: process.env.PGSSL === "true" ? { rejectUnauthorized: false } : undefined,
-});
+async function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
-async function ensureMigrationsTable() {
-  await pool.query(`
+async function ensureMigrationsTable(client = pool) {
+  await client.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -17,20 +18,20 @@ async function ensureMigrationsTable() {
   `);
 }
 
-async function getAppliedVersions() {
-  const { rows } = await pool.query(`SELECT version FROM schema_migrations ORDER BY version ASC`);
+async function getAppliedVersions(client = pool) {
+  const { rows } = await client.query(`SELECT version FROM schema_migrations ORDER BY version ASC`);
   return new Set(rows.map((row) => row.version));
 }
 
-async function run() {
+async function runMigrations(client = pool) {
   const migrationsDir = path.join(__dirname, "migrations");
   const files = fs
     .readdirSync(migrationsDir)
     .filter((file) => file.endsWith(".sql"))
     .sort((a, b) => a.localeCompare(b));
 
-  await ensureMigrationsTable();
-  const applied = await getAppliedVersions();
+  await ensureMigrationsTable(client);
+  const applied = await getAppliedVersions(client);
 
   for (const file of files) {
     if (applied.has(file)) {
@@ -38,24 +39,59 @@ async function run() {
     }
 
     const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
-    await pool.query("BEGIN");
+    await client.query("BEGIN");
     try {
-      await pool.query(sql);
-      await pool.query(`INSERT INTO schema_migrations (version) VALUES ($1)`, [file]);
-      await pool.query("COMMIT");
-      console.log(`Applied migration: ${file}`);
+      await client.query(sql);
+      await client.query(`INSERT INTO schema_migrations (version) VALUES ($1)`, [file]);
+      await client.query("COMMIT");
+      console.log(`[migrate] Applied migration: ${file}`);
     } catch (error) {
-      await pool.query("ROLLBACK");
+      await client.query("ROLLBACK");
       throw error;
     }
   }
 }
 
-run()
-  .catch((error) => {
-    console.error("Migration failed:", error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    await pool.end();
-  });
+async function runMigrationsWithRetry({
+  retries = 10,
+  delayMs = 5000,
+  client = pool,
+} = {}) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      console.log(`[migrate] Attempt ${attempt}/${retries}`);
+      await runMigrations(client);
+      console.log("[migrate] Migrations complete");
+      return;
+    } catch (error) {
+      lastError = error;
+      console.error(`[migrate] Attempt ${attempt} failed:`, error.message);
+
+      if (attempt < retries) {
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+if (require.main === module) {
+  runMigrationsWithRetry()
+    .catch((error) => {
+      console.error("[migrate] Migration failed:", error);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      await pool.end();
+    });
+}
+
+module.exports = {
+  ensureMigrationsTable,
+  getAppliedVersions,
+  runMigrations,
+  runMigrationsWithRetry,
+};

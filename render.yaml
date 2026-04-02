@@ -11,7 +11,7 @@ services:
     plan: free
     rootDir: .
     buildCommand: npm install
-    startCommand: npm run start:prod
+    startCommand: npm start
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
