@@ -1,9 +1,19 @@
 const { Pool } = require("pg");
 const { v4: uuidv4 } = require("uuid");
 
+const databaseUrl = process.env.DATABASE_URL;
+
+if (!databaseUrl) {
+  throw new Error("DATABASE_URL is required");
+}
+
+const useSsl = process.env.PGSSL === "false"
+  ? false
+  : { rejectUnauthorized: false };
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5432/kartik_social",
-  ssl: process.env.PGSSL === "true" ? { rejectUnauthorized: false } : undefined,
+  connectionString: databaseUrl,
+  ssl: useSsl,
 });
 
 async function ensureDatabaseConnection(client = pool) {
