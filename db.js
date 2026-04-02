@@ -1,0 +1,472 @@
+const { Pool } = require("pg");
+const { v4: uuidv4 } = require("uuid");
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5432/kartik_social",
+  ssl: process.env.PGSSL === "true" ? { rejectUnauthorized: false } : undefined,
+});
+
+async function ensureDatabaseConnection(client = pool) {
+  await client.query("SELECT 1");
+}
+
+function createPlaceholderImage(label, hueA, hueB) {
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1080">
+      <defs>
+        <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="hsl(${hueA}, 80%, 58%)" />
+          <stop offset="100%" stop-color="hsl(${hueB}, 80%, 48%)" />
+        </linearGradient>
+      </defs>
+      <rect width="1080" height="1080" fill="url(#g)" />
+      <circle cx="220" cy="240" r="120" fill="rgba(255,255,255,0.15)" />
+      <circle cx="860" cy="820" r="160" fill="rgba(255,255,255,0.08)" />
+      <text x="84" y="930" fill="white" font-family="Arial, sans-serif" font-size="84" font-weight="700">${label}</text>
+    </svg>
+  `.trim();
+
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
+function rowToUser(row) {
+  if (!row) return null;
+  return {
+    _id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    email: row.email,
+    avatar: row.avatar || "",
+    bio: row.bio || "",
+    followers: row.followers || [],
+    following: row.following || [],
+    isOnline: row.is_online,
+    lastSeen: row.last_seen,
+    createdAt: row.created_at,
+  };
+}
+
+function rowToPrivateUser(row) {
+  if (!row) return null;
+  return { ...rowToUser(row), password: row.password };
+}
+
+async function fetchUserById(id, client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT
+        u.*,
+        COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = u.id), '{}') AS followers,
+        COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = u.id), '{}') AS following
+      FROM users u
+      WHERE u.id = $1
+    `,
+    [id]
+  );
+  return rowToPrivateUser(rows[0]);
+}
+
+async function fetchPublicUserById(id, client = pool) {
+  const user = await fetchUserById(id, client);
+  if (!user) return null;
+  const { password, ...publicUser } = user;
+  return publicUser;
+}
+
+async function fetchUsersByIds(ids, client = pool) {
+  return Promise.all(ids.map((id) => fetchPublicUserById(id, client)));
+}
+
+async function findUserByEmail(email, client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT
+        u.*,
+        COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = u.id), '{}') AS followers,
+        COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = u.id), '{}') AS following
+      FROM users u
+      WHERE LOWER(u.email) = LOWER($1)
+    `,
+    [email]
+  );
+  return rowToPrivateUser(rows[0]);
+}
+
+async function userExists(username, email, client = pool) {
+  const { rows } = await client.query(
+    `SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2) LIMIT 1`,
+    [username, email]
+  );
+  return rows.length > 0;
+}
+
+async function createUserRecord({ username, email, password, displayName, bio, avatar, isOnline }, client = pool) {
+  const id = uuidv4();
+  await client.query(
+    `
+      INSERT INTO users (id, username, email, password, display_name, bio, avatar, is_online, last_seen, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+    `,
+    [id, username, email, password, displayName, bio, avatar, isOnline]
+  );
+  return fetchPublicUserById(id, client);
+}
+
+async function markUserOnline(userId, client = pool) {
+  await client.query(`UPDATE users SET is_online = TRUE, last_seen = NOW() WHERE id = $1`, [userId]);
+}
+
+async function updateUserProfile(userId, { displayName, bio, avatar }, client = pool) {
+  await client.query(
+    `
+      UPDATE users
+      SET
+        display_name = COALESCE($2, display_name),
+        bio = COALESCE($3, bio),
+        avatar = COALESCE($4, avatar)
+      WHERE id = $1
+    `,
+    [
+      userId,
+      typeof displayName === "string" && displayName.trim() ? displayName.trim() : null,
+      typeof bio === "string" ? bio.trim() : null,
+      typeof avatar === "string" && avatar.trim() ? avatar.trim() : null,
+    ]
+  );
+  return fetchPublicUserById(userId, client);
+}
+
+async function getStories(userId, client = pool) {
+  const { rows } = await client.query(`SELECT id FROM users WHERE id <> $1 ORDER BY created_at DESC LIMIT 8`, [userId]);
+  return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
+async function getOnlineUsers(userId, client = pool) {
+  const { rows } = await client.query(`SELECT id FROM users WHERE id <> $1 AND is_online = TRUE ORDER BY username ASC`, [userId]);
+  return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
+async function searchUsers(queryText, client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT id
+      FROM users
+      WHERE LOWER(username) LIKE $1 OR LOWER(display_name) LIKE $1 OR LOWER(COALESCE(bio, '')) LIKE $1
+      ORDER BY username ASC
+    `,
+    [`%${queryText.toLowerCase()}%`]
+  );
+  return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
+async function toggleFollow(userId, targetId, client = pool) {
+  const existing = await client.query(`SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2`, [userId, targetId]);
+  if (existing.rowCount > 0) {
+    await client.query(`DELETE FROM follows WHERE follower_id = $1 AND following_id = $2`, [userId, targetId]);
+  } else {
+    await client.query(`INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)`, [userId, targetId]);
+  }
+  return fetchPublicUserById(targetId, client);
+}
+async function fetchCommentsForPost(postId, client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT
+        c.id,
+        c.text,
+        c.created_at,
+        u.id AS author_id,
+        u.username,
+        u.display_name,
+        u.email,
+        u.avatar,
+        u.bio,
+        u.is_online,
+        u.last_seen,
+        u.created_at AS user_created_at,
+        COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = u.id), '{}') AS followers,
+        COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = u.id), '{}') AS following
+      FROM comments c
+      JOIN users u ON u.id = c.author_id
+      WHERE c.post_id = $1
+      ORDER BY c.created_at ASC
+    `,
+    [postId]
+  );
+
+  return rows.map((row) => ({
+    _id: row.id,
+    text: row.text,
+    createdAt: row.created_at,
+    author: rowToUser({
+      id: row.author_id,
+      username: row.username,
+      display_name: row.display_name,
+      email: row.email,
+      avatar: row.avatar,
+      bio: row.bio,
+      followers: row.followers,
+      following: row.following,
+      is_online: row.is_online,
+      last_seen: row.last_seen,
+      created_at: row.user_created_at,
+    }),
+  }));
+}
+
+async function hydratePosts(rows, client = pool) {
+  return Promise.all(
+    rows.map(async (row) => ({
+      _id: row.id,
+      author: await fetchPublicUserById(row.author_id, client),
+      caption: row.caption,
+      media: row.media || [],
+      likes: row.likes || [],
+      comments: await fetchCommentsForPost(row.id, client),
+      createdAt: row.created_at,
+    }))
+  );
+}
+
+async function fetchPosts(sql, params = [], client = pool) {
+  const { rows } = await client.query(sql, params);
+  return hydratePosts(rows, client);
+}
+
+async function getSinglePost(postId, client = pool) {
+  const posts = await fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      WHERE p.id = $1
+    `,
+    [postId],
+    client
+  );
+  return posts[0] || null;
+}
+
+async function getFeedPosts(userId, offset, limit, client = pool) {
+  const totalResult = await client.query(
+    `
+      SELECT COUNT(*)::int AS total
+      FROM posts p
+      WHERE p.author_id = $1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id)
+    `,
+    [userId]
+  );
+
+  const items = await fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      WHERE p.author_id = $1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id)
+      ORDER BY p.created_at DESC
+      LIMIT $2 OFFSET $3
+    `,
+    [userId, limit, offset],
+    client
+  );
+
+  const total = totalResult.rows[0].total;
+  const nextOffset = offset + items.length;
+  return { items, offset, nextOffset, hasMore: nextOffset < total, total };
+}
+
+async function getExplorePosts(offset, limit, client = pool) {
+  const totalResult = await client.query(`SELECT COUNT(*)::int AS total FROM posts`);
+
+  const items = await fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      ORDER BY ((SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) + (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id)) DESC, p.created_at DESC
+      LIMIT $1 OFFSET $2
+    `,
+    [limit, offset],
+    client
+  );
+
+  const total = totalResult.rows[0].total;
+  const nextOffset = offset + items.length;
+  return { items, offset, nextOffset, hasMore: nextOffset < total, total };
+}
+
+async function searchPosts(queryText, client = pool) {
+  return fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      JOIN users u ON u.id = p.author_id
+      WHERE LOWER(p.caption) LIKE $1 OR LOWER(u.username) LIKE $1 OR LOWER(u.display_name) LIKE $1
+      ORDER BY p.created_at DESC
+    `,
+    [`%${queryText.toLowerCase()}%`],
+    client
+  );
+}
+
+async function getUserPosts(userId, client = pool) {
+  return fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      WHERE p.author_id = $1
+      ORDER BY p.created_at DESC
+    `,
+    [userId],
+    client
+  );
+}
+
+async function createPost({ authorId, caption, media }, client = pool) {
+  const postId = uuidv4();
+  await client.query(`INSERT INTO posts (id, author_id, caption, created_at) VALUES ($1, $2, $3, NOW())`, [postId, authorId, caption]);
+  for (let index = 0; index < media.length; index += 1) {
+    await client.query(`INSERT INTO post_media (post_id, url, type, position) VALUES ($1, $2, $3, $4)`, [postId, media[index].url, media[index].type, index]);
+  }
+  return getSinglePost(postId, client);
+}
+
+async function toggleLike(postId, userId, client = pool) {
+  const existing = await client.query(`SELECT 1 FROM likes WHERE post_id = $1 AND user_id = $2`, [postId, userId]);
+  if (existing.rowCount > 0) {
+    await client.query(`DELETE FROM likes WHERE post_id = $1 AND user_id = $2`, [postId, userId]);
+  } else {
+    await client.query(`INSERT INTO likes (post_id, user_id, created_at) VALUES ($1, $2, NOW())`, [postId, userId]);
+  }
+  return getSinglePost(postId, client);
+}
+
+async function addComment(postId, userId, text, client = pool) {
+  const existing = await client.query(`SELECT 1 FROM posts WHERE id = $1`, [postId]);
+  if (existing.rowCount === 0) return null;
+  await client.query(`INSERT INTO comments (id, post_id, author_id, text, created_at) VALUES ($1, $2, $3, $4, NOW())`, [uuidv4(), postId, userId, text]);
+  return getSinglePost(postId, client);
+}
+
+function serializeMessage(row) {
+  return {
+    _id: row.id,
+    sender: rowToUser({ id: row.sender_id, username: row.sender_username, display_name: row.sender_display_name, email: row.sender_email, avatar: row.sender_avatar, bio: row.sender_bio, followers: row.sender_followers, following: row.sender_following, is_online: row.sender_is_online, last_seen: row.sender_last_seen, created_at: row.sender_created_at }),
+    receiver: rowToUser({ id: row.receiver_id, username: row.receiver_username, display_name: row.receiver_display_name, email: row.receiver_email, avatar: row.receiver_avatar, bio: row.receiver_bio, followers: row.receiver_followers, following: row.receiver_following, is_online: row.receiver_is_online, last_seen: row.receiver_last_seen, created_at: row.receiver_created_at }),
+    text: row.text,
+    createdAt: row.created_at,
+    read: row.read,
+  };
+}
+
+const MESSAGE_SELECT = `
+  SELECT
+    m.id, m.sender_id, m.receiver_id, m.text, m.created_at, m.read,
+    su.username AS sender_username, su.display_name AS sender_display_name, su.email AS sender_email, su.avatar AS sender_avatar, su.bio AS sender_bio, su.is_online AS sender_is_online, su.last_seen AS sender_last_seen, su.created_at AS sender_created_at,
+    COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = su.id), '{}') AS sender_followers,
+    COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = su.id), '{}') AS sender_following,
+    ru.username AS receiver_username, ru.display_name AS receiver_display_name, ru.email AS receiver_email, ru.avatar AS receiver_avatar, ru.bio AS receiver_bio, ru.is_online AS receiver_is_online, ru.last_seen AS receiver_last_seen, ru.created_at AS receiver_created_at,
+    COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = ru.id), '{}') AS receiver_followers,
+    COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = ru.id), '{}') AS receiver_following
+  FROM messages m
+  JOIN users su ON su.id = m.sender_id
+  JOIN users ru ON ru.id = m.receiver_id
+`;
+
+async function getThread(userId, otherUserId, client = pool) {
+  await client.query(`UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`, [otherUserId, userId]);
+  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE (m.sender_id = $1 AND m.receiver_id = $2) OR (m.sender_id = $2 AND m.receiver_id = $1) ORDER BY m.created_at ASC`, [userId, otherUserId]);
+  return rows.map(serializeMessage);
+}
+
+async function createMessage(senderId, receiverId, text, client = pool) {
+  const id = uuidv4();
+  await client.query(`INSERT INTO messages (id, sender_id, receiver_id, text, created_at, read) VALUES ($1, $2, $3, $4, NOW(), FALSE)`, [id, senderId, receiverId, text]);
+  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
+  return serializeMessage(rows[0]);
+}
+
+async function getConversations(userId, client = pool) {
+  const { rows } = await client.query(
+    `
+      WITH related AS (
+        SELECT m.*, CASE WHEN m.sender_id = $1 THEN m.receiver_id ELSE m.sender_id END AS participant_id
+        FROM messages m
+        WHERE m.sender_id = $1 OR m.receiver_id = $1
+      ), latest AS (
+        SELECT DISTINCT ON (participant_id) participant_id, id, created_at
+        FROM related
+        ORDER BY participant_id, created_at DESC
+      ), unread AS (
+        SELECT participant_id, COUNT(*)::int AS unread_count
+        FROM related
+        WHERE receiver_id = $1 AND read = FALSE
+        GROUP BY participant_id
+      )
+      SELECT latest.participant_id, latest.id AS message_id, COALESCE(unread.unread_count, 0) AS unread_count
+      FROM latest
+      LEFT JOIN unread ON unread.participant_id = latest.participant_id
+      ORDER BY latest.created_at DESC
+    `,
+    [userId]
+  );
+
+  return Promise.all(rows.map(async (row) => ({
+    _id: row.participant_id,
+    participant: await fetchPublicUserById(row.participant_id, client),
+    lastMessage: serializeMessage((await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [row.message_id])).rows[0]),
+    unreadCount: row.unread_count,
+  })));
+}
+module.exports = {
+  ensureDatabaseConnection,
+  createPlaceholderImage,
+  fetchUserById,
+  fetchPublicUserById,
+  findUserByEmail,
+  userExists,
+  markUserOnline,
+  createUserRecord,
+  updateUserProfile,
+  getStories,
+  getOnlineUsers,
+  searchUsers,
+  toggleFollow,
+  getFeedPosts,
+  getExplorePosts,
+  searchPosts,
+  getUserPosts,
+  createPost,
+  toggleLike,
+  addComment,
+  getThread,
+  createMessage,
+  getConversations,
+};
