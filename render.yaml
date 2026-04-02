@@ -24,3 +24,5 @@ services:
         sync: false
       - key: CORS_ORIGIN
         sync: false
+      - key: PGSSL
+        value: "true"
