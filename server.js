@@ -35,7 +35,7 @@ const { runMigrationsWithRetry } = require("./migrate");
 const app = express();
 const PORT = Number.parseInt(process.env.PORT || "5000", 10);
 const HOST = "0.0.0.0";
-const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "";
+const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "https://kartik-social-api.onrender.com";
 const DB_BOOT_RETRIES = Math.max(1, Number.parseInt(process.env.DB_BOOT_RETRIES || "20", 10));
 const DB_BOOT_DELAY_MS = Math.max(1000, Number.parseInt(process.env.DB_BOOT_DELAY_MS || "5000", 10));
 const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
@@ -268,7 +268,7 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
     const caption = String(req.body.caption || "").trim();
     const uploadedFiles = Array.isArray(req.files) ? req.files : [];
     const media = uploadedFiles.slice(0, 1).map((file) => ({
-      url: `${API_BASE_URL}/uploads/${file.filename}`,
+      url: `uploads/${file.filename}`,
       type: file.mimetype.startsWith("video") ? "video" : "image",
     }));
 
