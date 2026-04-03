@@ -368,6 +368,20 @@ async function createPost({ authorId, caption, media }, client = pool) {
   return getSinglePost(postId, client);
 }
 
+async function deletePost(postId, userId, client = pool) {
+  const { rows } = await client.query(`SELECT author_id FROM posts WHERE id = $1`, [postId]);
+  if (rows.length === 0) {
+    return { ok: false, reason: "not_found" };
+  }
+
+  if (rows[0].author_id !== userId) {
+    return { ok: false, reason: "forbidden" };
+  }
+
+  await client.query(`DELETE FROM posts WHERE id = $1`, [postId]);
+  return { ok: true };
+}
+
 async function toggleLike(postId, userId, client = pool) {
   const existing = await client.query(`SELECT 1 FROM likes WHERE post_id = $1 AND user_id = $2`, [postId, userId]);
   if (existing.rowCount > 0) {
@@ -475,6 +489,7 @@ module.exports = {
   searchPosts,
   getUserPosts,
   createPost,
+  deletePost,
   toggleLike,
   addComment,
   getThread,

@@ -24,6 +24,7 @@ const {
   searchPosts,
   getUserPosts,
   createPost,
+  deletePost,
   toggleLike,
   addComment,
   getThread,
@@ -280,6 +281,26 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
   } catch (error) {
     console.error("[posts] Create failed:", error);
     res.status(500).json({ message: "Post creation failed" });
+  }
+});
+app.delete("/api/posts/:id", requireAuth, async (req, res) => {
+  try {
+    const result = await deletePost(req.params.id, req.user._id);
+
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return res.status(404).json({ message: "Post not found" });
+      }
+
+      if (result.reason === "forbidden") {
+        return res.status(403).json({ message: "You can only delete your own posts" });
+      }
+    }
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("[posts] Delete failed:", error);
+    return res.status(500).json({ message: "Post deletion failed" });
   }
 });
 app.post("/api/posts/:id/like", requireAuth, async (req, res) => {
