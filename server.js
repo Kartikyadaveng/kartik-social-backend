@@ -1,10 +1,9 @@
 require("dotenv").config();
 const express = require("express");
 const bcrypt = require("bcryptjs");
+const { v2: cloudinary } = require("cloudinary");
 const cors = require("cors");
 const multer = require("multer");
-const fs = require("fs");
-const path = require("path");
 const {
   ensureDatabaseConnection,
   createPlaceholderImage,
@@ -43,6 +42,20 @@ const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
+const cloudinaryConfigured = Boolean(
+  process.env.CLOUDINARY_CLOUD_NAME &&
+  process.env.CLOUDINARY_API_KEY &&
+  process.env.CLOUDINARY_API_SECRET
+);
+
+if (cloudinaryConfigured) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+    secure: true,
+  });
+}
 
 const state = {
   ready: false,
@@ -84,18 +97,12 @@ function requireReady(req, res, next) {
   });
 }
 
-const uploadDir = path.join(__dirname, "uploads");
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, uploadDir),
-  filename: (_req, file, cb) => cb(null, `${Date.now()}-${file.originalname}`),
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+  },
 });
-
-const upload = multer({ storage });
-app.use("/uploads", express.static(uploadDir));
 app.use("/api", requireReady);
 
 const messageStreams = new Map();
@@ -149,6 +156,31 @@ function removeMessageStream(userId, stream) {
 function sendSseEvent(stream, event, payload) {
   stream.write(`event: ${event}\n`);
   stream.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+async function uploadFileToCloudinary(file) {
+  if (!cloudinaryConfigured) {
+    throw new Error("Cloudinary is not configured");
+  }
+
+  return new Promise((resolve, reject) => {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: "kartik-social/posts",
+        resource_type: "auto",
+      },
+      (error, result) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+
+        resolve(result);
+      }
+    );
+
+    uploadStream.end(file.buffer);
+  });
 }
 
 async function broadcastConversationUpdate(userId) {
@@ -268,10 +300,15 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
   try {
     const caption = String(req.body.caption || "").trim();
     const uploadedFiles = Array.isArray(req.files) ? req.files : [];
-    const media = uploadedFiles.slice(0, 1).map((file) => ({
-      url: `uploads/${file.filename}`,
-      type: file.mimetype.startsWith("video") ? "video" : "image",
-    }));
+    const media = [];
+
+    if (uploadedFiles.length > 0) {
+      const uploadedAsset = await uploadFileToCloudinary(uploadedFiles[0]);
+      media.push({
+        url: uploadedAsset.secure_url,
+        type: uploadedFiles[0].mimetype.startsWith("video") ? "video" : "image",
+      });
+    }
 
     if (!caption && media.length === 0) {
       return res.status(400).json({ message: "Add a caption or media before posting" });
@@ -394,6 +431,7 @@ async function start() {
     host: HOST,
     apiBaseUrl: API_BASE_URL,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
+    cloudinaryConfigured,
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
 
