@@ -150,6 +150,11 @@ async function updateUserProfile(userId, { displayName, bio, avatar }, client = 
   return fetchPublicUserById(userId, client);
 }
 
+async function deleteUserAccount(userId, client = pool) {
+  const { rowCount } = await client.query(`DELETE FROM users WHERE id = $1`, [userId]);
+  return rowCount > 0;
+}
+
 async function getStories(userId, client = pool) {
   const { rows } = await client.query(`SELECT id FROM users WHERE id <> $1 ORDER BY created_at DESC LIMIT 8`, [userId]);
   return fetchUsersByIds(rows.map((row) => row.id), client);
@@ -485,6 +490,7 @@ module.exports = {
   markUserOffline,
   createUserRecord,
   updateUserProfile,
+  deleteUserAccount,
   getStories,
   getOnlineUsers,
   searchUsers,

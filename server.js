@@ -17,6 +17,7 @@ const {
   markUserOffline,
   createUserRecord,
   updateUserProfile,
+  deleteUserAccount,
   getStories,
   getOnlineUsers,
   searchUsers,
@@ -359,6 +360,29 @@ app.put("/api/auth/profile", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("[profile] Update failed:", error);
     res.status(500).json({ message: "Profile update failed" });
+  }
+});
+
+app.delete("/api/auth/me", requireAuth, async (req, res) => {
+  try {
+    const deleted = await deleteUserAccount(req.user._id);
+    if (!deleted) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const sockets = userSockets.get(req.user._id);
+    if (sockets) {
+      sockets.forEach((socketId) => {
+        socketUsers.delete(socketId);
+      });
+      userSockets.delete(req.user._id);
+      emitOnlineUsers();
+    }
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("[auth] Account deletion failed:", error);
+    return res.status(500).json({ message: "Account deletion failed" });
   }
 });
 
