@@ -276,9 +276,12 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
     `
       SELECT COUNT(*)::int AS total
       FROM posts p
-      WHERE p.author_id = $1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id)
-    `,
-    [userId]
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM post_media pm
+        WHERE pm.post_id = p.id AND pm.type = 'video'
+      )
+    `
   );
 
   const items = await fetchPosts(
@@ -291,11 +294,15 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
       FROM posts p
-      WHERE p.author_id = $1 OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.author_id)
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM post_media pm
+        WHERE pm.post_id = p.id AND pm.type = 'video'
+      )
       ORDER BY p.created_at DESC
-      LIMIT $2 OFFSET $3
+      LIMIT $1 OFFSET $2
     `,
-    [userId, limit, offset],
+    [limit, offset],
     client
   );
 

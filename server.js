@@ -53,6 +53,11 @@ const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_API_KEY &&
   process.env.CLOUDINARY_API_SECRET
 );
+const missingCloudinaryEnvVars = [
+  "CLOUDINARY_CLOUD_NAME",
+  "CLOUDINARY_API_KEY",
+  "CLOUDINARY_API_SECRET",
+].filter((key) => !process.env[key]);
 
 if (cloudinaryConfigured) {
   cloudinary.config({
@@ -120,7 +125,7 @@ function requireReady(req, res, next) {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 10 * 1024 * 1024,
+    fileSize: 100 * 1024 * 1024,
   },
 });
 app.use("/api", requireReady);
@@ -229,28 +234,52 @@ function sendSseEvent(stream, event, payload) {
   stream.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
-async function uploadFileToCloudinary(file) {
+async function uploadFileToCloudinary(file, options = {}) {
   if (!cloudinaryConfigured) {
     throw new Error("Cloudinary is not configured");
   }
 
-  return new Promise((resolve, reject) => {
-    const uploadStream = cloudinary.uploader.upload_stream(
-      {
-        folder: "kartik-social/posts",
-        resource_type: "auto",
-      },
-      (error, result) => {
-        if (error) {
-          reject(error);
-          return;
-        }
+  const base64 = file.buffer.toString("base64");
+  const dataUri = `data:${file.mimetype};base64,${base64}`;
 
-        resolve(result);
+  try {
+    const result = await cloudinary.uploader.upload(dataUri, {
+      folder: "kartik-social/posts",
+      resource_type: "auto",
+      ...options,
+    });
+
+    console.log("[cloudinary] Upload success:", {
+      public_id: result?.public_id,
+      resource_type: result?.resource_type,
+      bytes: result?.bytes,
+      duration: result?.duration,
+      secure_url: result?.secure_url,
+    });
+
+    return result;
+  } catch (error) {
+    console.error("[cloudinary] Upload failed:", {
+      message: error?.message,
+      http_code: error?.http_code,
+      name: error?.name,
+      error: error?.error || null,
+      fullError: error,
+    });
+    throw error;
+  }
+}
+
+function runSingleFileUpload(fieldName) {
+  return (req, res) => new Promise((resolve, reject) => {
+    upload.single(fieldName)(req, res, (error) => {
+      if (error) {
+        reject(error);
+        return;
       }
-    );
 
-    uploadStream.end(file.buffer);
+      resolve();
+    });
   });
 }
 
@@ -425,6 +454,10 @@ app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUs
 app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id)));
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
   try {
+    console.log("[posts] Upload started", {
+      bodyKeys: Object.keys(req.body || {}),
+      fileCount: Array.isArray(req.files) ? req.files.length : 0,
+    });
     const caption = String(req.body.caption || "").trim();
     const uploadedFiles = Array.isArray(req.files) ? req.files : [];
     const media = [];
@@ -441,10 +474,116 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
       return res.status(400).json({ message: "Add a caption or media before posting" });
     }
 
-    res.json(await createPost({ authorId: req.user._id, caption, media }));
+    const createdPost = await createPost({ authorId: req.user._id, caption, media });
+    console.log("[posts] DB save success:", {
+      postId: createdPost?._id,
+      authorId: req.user._id,
+      mediaCount: media.length,
+    });
+    res.json(createdPost);
   } catch (error) {
     console.error("[posts] Create failed:", error);
-    res.status(500).json({ message: "Post creation failed" });
+    res.status(500).json({ message: error?.message || "Post creation failed" });
+  }
+});
+app.post("/api/reels", requireAuth, async (req, res) => {
+  try {
+    await runSingleFileUpload("video")(req, res);
+
+    console.log("[reels] Upload started", {
+      captionLength: String(req.body?.caption || "").trim().length,
+      hasFile: Boolean(req.file),
+      mimetype: req.file?.mimetype || null,
+      size: req.file?.size || null,
+    });
+    console.log("[reels] req.file:", req.file);
+
+    if (!cloudinaryConfigured) {
+      console.error("[reels] Missing Cloudinary env vars:", missingCloudinaryEnvVars);
+      return res.status(500).json({
+        message: "Cloudinary configuration is missing on the server",
+        details: missingCloudinaryEnvVars.length > 0
+          ? `Missing env vars: ${missingCloudinaryEnvVars.join(", ")}`
+          : null,
+      });
+    }
+
+    if (!req.file) {
+      return res.status(400).json({
+        message: "Reel video is required",
+        details: "Expected multipart/form-data with the file field named \"video\".",
+      });
+    }
+
+    if (!req.file.mimetype.startsWith("video/")) {
+      return res.status(400).json({ message: "Only video files can be uploaded as reels" });
+    }
+
+    const caption = String(req.body.caption || "").trim();
+    const uploadedAsset = await uploadFileToCloudinary(req.file, {
+      folder: "kartik-social/reels",
+      resource_type: "video",
+    });
+
+    console.log("[reels] Cloudinary response:", {
+      public_id: uploadedAsset?.public_id,
+      resource_type: uploadedAsset?.resource_type,
+      bytes: uploadedAsset?.bytes,
+      duration: uploadedAsset?.duration,
+      secure_url: uploadedAsset?.secure_url,
+    });
+
+    if (!uploadedAsset?.secure_url) {
+      return res.status(502).json({
+        message: "Cloudinary upload did not return a usable video URL",
+      });
+    }
+
+    const createdReel = await createPost({
+      authorId: req.user._id,
+      caption,
+      media: [
+        {
+          url: uploadedAsset.secure_url,
+          type: "video",
+        },
+      ],
+    });
+
+    console.log("[reels] DB save success:", {
+      postId: createdReel?._id,
+      authorId: req.user._id,
+      secure_url: uploadedAsset.secure_url,
+    });
+
+    return res.json(createdReel);
+  } catch (error) {
+    if (error instanceof multer.MulterError) {
+      console.error("[reels] Multer error:", {
+        code: error.code,
+        message: error.message,
+        field: error.field,
+      });
+
+      return res.status(400).json({
+        message: error.code === "LIMIT_FILE_SIZE"
+          ? "Video file is too large. Max upload size is 100MB."
+          : "Reel upload validation failed",
+        details: error.message,
+      });
+    }
+
+    console.error("[reels] Create failed:", {
+      message: error?.message,
+      stack: error?.stack,
+      cloudinary: error?.error || null,
+      fullError: error,
+    });
+
+    return res.status(error?.http_code || 500).json({
+      message: error?.message || "Reel upload failed",
+      details: error?.error?.message || error?.error?.error?.message || null,
+    });
   }
 });
 app.delete("/api/posts/:id", requireAuth, async (req, res) => {
@@ -559,6 +698,7 @@ async function start() {
     apiBaseUrl: API_BASE_URL,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
     cloudinaryConfigured,
+    missingCloudinaryEnvVars,
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
 
