@@ -126,6 +126,10 @@ async function markUserOnline(userId, client = pool) {
   await client.query(`UPDATE users SET is_online = TRUE, last_seen = NOW() WHERE id = $1`, [userId]);
 }
 
+async function markUserOffline(userId, client = pool) {
+  await client.query(`UPDATE users SET is_online = FALSE, last_seen = NOW() WHERE id = $1`, [userId]);
+}
+
 async function updateUserProfile(userId, { displayName, bio, avatar }, client = pool) {
   await client.query(
     `
@@ -478,6 +482,7 @@ module.exports = {
   findUserByEmail,
   userExists,
   markUserOnline,
+  markUserOffline,
   createUserRecord,
   updateUserProfile,
   getStories,

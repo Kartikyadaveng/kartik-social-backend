@@ -1,9 +1,11 @@
 require("dotenv").config();
 const express = require("express");
+const http = require("http");
 const bcrypt = require("bcryptjs");
 const { v2: cloudinary } = require("cloudinary");
 const cors = require("cors");
 const multer = require("multer");
+const { Server } = require("socket.io");
 const {
   ensureDatabaseConnection,
   createPlaceholderImage,
@@ -12,6 +14,7 @@ const {
   findUserByEmail,
   userExists,
   markUserOnline,
+  markUserOffline,
   createUserRecord,
   updateUserProfile,
   getStories,
@@ -33,6 +36,7 @@ const {
 const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
+const server = http.createServer(app);
 const PORT = Number.parseInt(process.env.PORT || "5000", 10);
 const HOST = "0.0.0.0";
 const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "https://kartik-social-api.onrender.com";
@@ -62,6 +66,20 @@ const state = {
   booting: false,
   lastError: null,
 };
+
+const io = new Server(server, {
+  cors: {
+    origin(origin, callback) {
+      if (!origin || corsOrigins.length === 0 || corsOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error("Blocked by CORS"));
+    },
+    credentials: false,
+  },
+});
 
 app.use(cors({
   origin(origin, callback) {
@@ -106,6 +124,57 @@ const upload = multer({
 app.use("/api", requireReady);
 
 const messageStreams = new Map();
+const userSockets = new Map();
+const socketUsers = new Map();
+
+function getOnlineUserIds() {
+  return Array.from(userSockets.entries())
+    .filter(([, socketIds]) => socketIds.size > 0)
+    .map(([userId]) => userId);
+}
+
+function emitOnlineUsers() {
+  io.emit("online-users", getOnlineUserIds());
+}
+
+async function registerSocketPresence(userId, socketId) {
+  if (!userSockets.has(userId)) {
+    userSockets.set(userId, new Set());
+  }
+
+  const sockets = userSockets.get(userId);
+  const wasOffline = sockets.size === 0;
+  sockets.add(socketId);
+  socketUsers.set(socketId, userId);
+
+  if (wasOffline) {
+    await markUserOnline(userId);
+  }
+
+  emitOnlineUsers();
+}
+
+async function unregisterSocketPresence(socketId) {
+  const userId = socketUsers.get(socketId);
+  if (!userId) {
+    return;
+  }
+
+  socketUsers.delete(socketId);
+  const sockets = userSockets.get(userId);
+  if (!sockets) {
+    emitOnlineUsers();
+    return;
+  }
+
+  sockets.delete(socketId);
+  if (sockets.size === 0) {
+    userSockets.delete(userId);
+    await markUserOffline(userId);
+  }
+
+  emitOnlineUsers();
+}
 
 async function getUserFromToken(req) {
   const authHeader = req.headers.authorization;
@@ -203,6 +272,34 @@ async function broadcastMessageEvent(message) {
     })
   );
 }
+
+io.on("connection", (socket) => {
+  socket.emit("online-users", getOnlineUserIds());
+
+  socket.on("presence:join", async (userId) => {
+    const normalizedUserId = String(userId || "").trim();
+    if (!normalizedUserId) {
+      return;
+    }
+
+    try {
+      const user = await fetchPublicUserById(normalizedUserId);
+      if (!user) {
+        return;
+      }
+
+      await registerSocketPresence(normalizedUserId, socket.id);
+    } catch (error) {
+      console.error("[socket] Failed to register presence:", error);
+    }
+  });
+
+  socket.on("disconnect", () => {
+    unregisterSocketPresence(socket.id).catch((error) => {
+      console.error("[socket] Failed to unregister presence:", error);
+    });
+  });
+});
 
 app.post("/api/auth/signup", async (req, res) => {
   try {
@@ -435,7 +532,7 @@ async function start() {
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
 
-  app.listen(process.env.PORT || 5000, HOST, () => {
+  server.listen(process.env.PORT || 5000, HOST, () => {
     console.log(`[startup] HTTP server listening on ${HOST}:${process.env.PORT || 5000}`);
   });
 
