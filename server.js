@@ -32,6 +32,7 @@ const {
   toggleLike,
   addComment,
   getThread,
+  markThreadRead,
   createMessage,
   getConversations,
 } = require("./db");
@@ -285,10 +286,17 @@ function runSingleFileUpload(fieldName) {
 
 async function broadcastConversationUpdate(userId) {
   const streams = messageStreams.get(userId);
-  if (!streams) return;
-
   const payload = await getConversations(userId);
-  streams.forEach((stream) => sendSseEvent(stream, "conversations", payload));
+  if (streams) {
+    streams.forEach((stream) => sendSseEvent(stream, "conversations", payload));
+  }
+
+  const sockets = userSockets.get(userId);
+  if (sockets) {
+    sockets.forEach((socketId) => {
+      io.to(socketId).emit("chat:conversations", payload);
+    });
+  }
 }
 
 async function broadcastMessageEvent(message) {
@@ -298,6 +306,12 @@ async function broadcastMessageEvent(message) {
       const streams = messageStreams.get(userId);
       if (streams) {
         streams.forEach((stream) => sendSseEvent(stream, "message", message));
+      }
+      const sockets = userSockets.get(userId);
+      if (sockets) {
+        sockets.forEach((socketId) => {
+          io.to(socketId).emit("chat:message", message);
+        });
       }
       await broadcastConversationUpdate(userId);
     })
@@ -322,6 +336,78 @@ io.on("connection", (socket) => {
       await registerSocketPresence(normalizedUserId, socket.id);
     } catch (error) {
       console.error("[socket] Failed to register presence:", error);
+    }
+  });
+
+  socket.on("chat:typing", ({ from, to, isTyping }) => {
+    const fromUserId = String(from || "").trim();
+    const toUserId = String(to || "").trim();
+    if (!fromUserId || !toUserId) {
+      return;
+    }
+
+    const sockets = userSockets.get(toUserId);
+    if (!sockets) {
+      return;
+    }
+
+    sockets.forEach((socketId) => {
+      io.to(socketId).emit("chat:typing", {
+        from: fromUserId,
+        to: toUserId,
+        isTyping: Boolean(isTyping),
+      });
+    });
+  });
+
+  socket.on("chat:send", async ({ from, to, text }) => {
+    const fromUserId = String(from || "").trim();
+    const toUserId = String(to || "").trim();
+    const messageText = String(text || "").trim();
+
+    if (!fromUserId || !toUserId || !messageText) {
+      return;
+    }
+
+    try {
+      const sender = await fetchPublicUserById(fromUserId);
+      const receiver = await fetchPublicUserById(toUserId);
+      if (!sender || !receiver) {
+        return;
+      }
+
+      const message = await createMessage(fromUserId, toUserId, messageText);
+      await broadcastMessageEvent(message);
+    } catch (error) {
+      console.error("[socket] Failed to send chat message:", error);
+    }
+  });
+
+  socket.on("chat:read", async ({ userId, otherUserId }) => {
+    const readerId = String(userId || "").trim();
+    const partnerId = String(otherUserId || "").trim();
+    if (!readerId || !partnerId) {
+      return;
+    }
+
+    try {
+      const updatedCount = await markThreadRead(readerId, partnerId);
+      if (updatedCount > 0) {
+        const partnerSockets = userSockets.get(partnerId);
+        if (partnerSockets) {
+          partnerSockets.forEach((socketId) => {
+            io.to(socketId).emit("chat:read", {
+              userId: readerId,
+              otherUserId: partnerId,
+            });
+          });
+        }
+      }
+
+      await broadcastConversationUpdate(readerId);
+      await broadcastConversationUpdate(partnerId);
+    } catch (error) {
+      console.error("[socket] Failed to mark chat thread as read:", error);
     }
   });
 

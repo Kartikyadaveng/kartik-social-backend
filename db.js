@@ -487,6 +487,15 @@ async function getThread(userId, otherUserId, client = pool) {
   return rows.map(serializeMessage);
 }
 
+async function markThreadRead(userId, otherUserId, client = pool) {
+  const result = await client.query(
+    `UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`,
+    [otherUserId, userId]
+  );
+
+  return result.rowCount;
+}
+
 async function createMessage(senderId, receiverId, text, client = pool) {
   const id = uuidv4();
   await client.query(`INSERT INTO messages (id, sender_id, receiver_id, text, created_at, read) VALUES ($1, $2, $3, $4, NOW(), FALSE)`, [id, senderId, receiverId, text]);
@@ -553,6 +562,7 @@ module.exports = {
   toggleLike,
   addComment,
   getThread,
+  markThreadRead,
   createMessage,
   getConversations,
 };
