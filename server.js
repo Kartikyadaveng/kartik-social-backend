@@ -54,12 +54,17 @@ const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_API_KEY &&
   process.env.CLOUDINARY_API_SECRET
 );
+const GEMINI_MODEL_ALIASES = {
+  "gemini-pro": "gemini-2.0-flash-lite",
+  "gemini-1.5-flash": "gemini-2.0-flash-lite",
+};
 const geminiApiKey = String(
   process.env.GEMINI_API_KEY ||
   process.env.GOOGLE_API_KEY ||
   ""
 ).trim();
-const geminiModel = String(process.env.GEMINI_MODEL || "gemini-1.5-flash-latest").trim();
+const configuredGeminiModel = String(process.env.GEMINI_MODEL || "gemini-2.0-flash-lite").trim();
+const geminiModel = GEMINI_MODEL_ALIASES[configuredGeminiModel] || configuredGeminiModel;
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
@@ -279,30 +284,48 @@ async function uploadFileToCloudinary(file, options = {}) {
 
 async function generateGeminiText(prompt) {
   if (!geminiApiKey) {
-    throw new Error("Gemini API key is missing on the server");
+    const error = new Error("Gemini API key is missing on the server");
+    error.statusCode = 503;
+    throw error;
   }
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [{ text: prompt }],
-          },
-        ],
-      }),
-    }
-  );
+  let response;
+  try {
+    response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [{ text: prompt }],
+            },
+          ],
+        }),
+      }
+    );
+  } catch (cause) {
+    const error = new Error("Gemini request could not reach Google");
+    error.statusCode = 502;
+    error.cause = cause;
+    throw error;
+  }
 
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    console.error("[ai] Gemini request failed:", payload);
-    throw new Error(payload?.error?.message || "Gemini request failed");
+    console.error("[ai] Gemini request failed:", {
+      status: response.status,
+      statusText: response.statusText,
+      model: geminiModel,
+      payload,
+    });
+
+    const error = new Error(payload?.error?.message || "Gemini request failed");
+    error.statusCode = response.status === 404 ? 502 : response.status;
+    throw error;
   }
 
   const text = payload?.candidates?.[0]?.content?.parts
@@ -608,8 +631,17 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
     const text = await generateGeminiText(prompt);
     return res.json({ text, model: geminiModel });
   } catch (error) {
-    console.error("[ai] Chat failed:", error);
-    return res.status(500).json({ message: error?.message || "AI request failed" });
+    console.error("[ai] Chat failed:", {
+      message: error?.message,
+      statusCode: error?.statusCode,
+      model: geminiModel,
+      cause: error?.cause || null,
+    });
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "AI request failed",
+      model: geminiModel,
+      configured: Boolean(geminiApiKey),
+    });
   }
 });
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
