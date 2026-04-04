@@ -54,6 +54,12 @@ const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_API_KEY &&
   process.env.CLOUDINARY_API_SECRET
 );
+const geminiApiKey = String(
+  process.env.GEMINI_API_KEY ||
+  process.env.GOOGLE_API_KEY ||
+  ""
+).trim();
+const geminiModel = String(process.env.GEMINI_MODEL || "gemini-1.5-flash").trim();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
@@ -269,6 +275,46 @@ async function uploadFileToCloudinary(file, options = {}) {
     });
     throw error;
   }
+}
+
+async function generateGeminiText(prompt) {
+  if (!geminiApiKey) {
+    throw new Error("Gemini API key is missing on the server");
+  }
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [{ text: prompt }],
+          },
+        ],
+      }),
+    }
+  );
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.error("[ai] Gemini request failed:", payload);
+    throw new Error(payload?.error?.message || "Gemini request failed");
+  }
+
+  const text = payload?.candidates?.[0]?.content?.parts
+    ?.map((part) => part?.text || "")
+    .join("")
+    .trim();
+
+  if (!text) {
+    throw new Error("Gemini returned an empty response");
+  }
+
+  return text;
 }
 
 function runSingleFileUpload(fieldName) {
@@ -541,6 +587,31 @@ app.get("/api/posts/reels", requireAuth, async (req, res) => {
   res.json(await getReelsPosts(offset, limit));
 });
 app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await searchPosts(String(req.query.q || "").trim())));
+app.post("/api/ai/chat", requireAuth, async (req, res) => {
+  try {
+    const mode = String(req.body?.mode || "chat").trim();
+    const input = String(req.body?.input || "").trim();
+
+    if (!input) {
+      return res.status(400).json({ message: "AI input is required" });
+    }
+
+    let prompt = input;
+    if (mode === "caption") {
+      prompt = `Write 3 concise Instagram caption options for this idea:\n\n${input}\n\nReturn plain text as 3 numbered options.`;
+    } else if (mode === "hashtags") {
+      prompt = `Generate 20 relevant social media hashtags for this idea:\n\n${input}\n\nReturn plain text hashtags in one line.`;
+    } else {
+      prompt = `You are an assistant inside a social app. Respond clearly and concisely.\n\nUser: ${input}`;
+    }
+
+    const text = await generateGeminiText(prompt);
+    return res.json({ text, model: geminiModel });
+  } catch (error) {
+    console.error("[ai] Chat failed:", error);
+    return res.status(500).json({ message: error?.message || "AI request failed" });
+  }
+});
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
 app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id)));
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
@@ -789,6 +860,8 @@ async function start() {
     apiBaseUrl: API_BASE_URL,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
     cloudinaryConfigured,
+    geminiConfigured: Boolean(geminiApiKey),
+    geminiModel,
     missingCloudinaryEnvVars,
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
