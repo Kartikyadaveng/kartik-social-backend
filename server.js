@@ -59,7 +59,7 @@ const geminiApiKey = String(
   process.env.GOOGLE_API_KEY ||
   ""
 ).trim();
-const geminiModel = String(process.env.GEMINI_MODEL || "gemini-1.5-flash").trim();
+const geminiModel = String(process.env.GEMINI_MODEL || "gemini-1.5-flash-latest").trim();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
