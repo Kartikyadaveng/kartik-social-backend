@@ -329,6 +329,46 @@ async function getExplorePosts(offset, limit, client = pool) {
   return { items, offset, nextOffset, hasMore: nextOffset < total, total };
 }
 
+async function getReelsPosts(offset, limit, client = pool) {
+  const totalResult = await client.query(
+    `
+      SELECT COUNT(*)::int AS total
+      FROM posts p
+      WHERE EXISTS (
+        SELECT 1
+        FROM post_media pm
+        WHERE pm.post_id = p.id AND pm.type = 'video'
+      )
+    `
+  );
+
+  const items = await fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      WHERE EXISTS (
+        SELECT 1
+        FROM post_media pm
+        WHERE pm.post_id = p.id AND pm.type = 'video'
+      )
+      ORDER BY p.created_at DESC
+      LIMIT $1 OFFSET $2
+    `,
+    [limit, offset],
+    client
+  );
+
+  const total = totalResult.rows[0].total;
+  const nextOffset = offset + items.length;
+  return { items, offset, nextOffset, hasMore: nextOffset < total, total };
+}
+
 async function searchPosts(queryText, client = pool) {
   return fetchPosts(
     `
@@ -497,6 +537,7 @@ module.exports = {
   toggleFollow,
   getFeedPosts,
   getExplorePosts,
+  getReelsPosts,
   searchPosts,
   getUserPosts,
   createPost,

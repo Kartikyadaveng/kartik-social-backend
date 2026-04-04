@@ -24,6 +24,7 @@ const {
   toggleFollow,
   getFeedPosts,
   getExplorePosts,
+  getReelsPosts,
   searchPosts,
   getUserPosts,
   createPost,
@@ -413,6 +414,11 @@ app.get("/api/posts/explore", requireAuth, async (req, res) => {
   const offset = Math.max(0, Number.parseInt(String(req.query.offset || "0"), 10) || 0);
   const limit = Math.max(1, Number.parseInt(String(req.query.limit || "9"), 10) || 9);
   res.json(await getExplorePosts(offset, limit));
+});
+app.get("/api/reels", requireAuth, async (req, res) => {
+  const offset = Math.max(0, Number.parseInt(String(req.query.offset || "0"), 10) || 0);
+  const limit = Math.max(1, Number.parseInt(String(req.query.limit || "4"), 10) || 4);
+  res.json(await getReelsPosts(offset, limit));
 });
 app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await searchPosts(String(req.query.q || "").trim())));
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
