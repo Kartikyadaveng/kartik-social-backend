@@ -240,6 +240,7 @@ async function hydratePosts(rows, client = pool) {
       author: await fetchPublicUserById(row.author_id, client),
       caption: row.caption,
       media: row.media || [],
+      video: (row.media || []).find((item) => item?.type === "video")?.url || "",
       likes: row.likes || [],
       comments: await fetchCommentsForPost(row.id, client),
       createdAt: row.created_at,
