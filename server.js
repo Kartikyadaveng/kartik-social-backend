@@ -16,6 +16,7 @@ const {
   markUserOnline,
   markUserOffline,
   createUserRecord,
+  ensureAiBotUser,
   updateUserProfile,
   deleteUserAccount,
   getStories,
@@ -35,6 +36,7 @@ const {
   markThreadRead,
   createMessage,
   getConversations,
+  AI_BOT_ALIAS_ID,
 } = require("./db");
 const {
   generateGeminiReply,
@@ -141,6 +143,12 @@ app.use("/api", requireReady);
 const messageStreams = new Map();
 const userSockets = new Map();
 const socketUsers = new Map();
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 function getOnlineUserIds() {
   return Array.from(userSockets.entries())
@@ -318,11 +326,67 @@ async function broadcastMessageEvent(message) {
       if (sockets) {
         sockets.forEach((socketId) => {
           io.to(socketId).emit("chat:message", message);
+          io.to(socketId).emit("new_message", message);
         });
       }
       await broadcastConversationUpdate(userId);
     })
   );
+}
+
+function emitChatTyping(toUserId, fromUserId, isTyping) {
+  const sockets = userSockets.get(toUserId);
+  if (!sockets) {
+    return;
+  }
+
+  sockets.forEach((socketId) => {
+    io.to(socketId).emit("chat:typing", {
+      from: fromUserId,
+      to: toUserId,
+      isTyping,
+    });
+    io.to(socketId).emit("typing", {
+      from: fromUserId,
+      to: toUserId,
+      isTyping,
+    });
+  });
+}
+
+async function createAiReplyMessage(userId, text) {
+  const replyPrompt = [
+    "You are a friendly AI assistant inside a social media app. Keep replies short and natural.",
+    "",
+    `User message: ${text}`,
+  ].join("\n");
+
+  try {
+    const result = await generateGeminiReply(replyPrompt);
+    return result.reply;
+  } catch (error) {
+    console.error("[ai-chat] Gemini reply failed:", {
+      message: error?.message,
+      statusCode: error?.statusCode,
+      code: error?.code,
+      attemptedModels: error?.attemptedModels || [],
+    });
+    return "I hit a temporary issue. Try asking again in a moment.";
+  }
+}
+
+async function handleAiChatReply(userId, messageText) {
+  emitChatTyping(userId, AI_BOT_ALIAS_ID, true);
+
+  try {
+    await sleep(1400);
+    const replyText = await createAiReplyMessage(userId, messageText);
+    const replyMessage = await createMessage(AI_BOT_ALIAS_ID, userId, replyText);
+    await broadcastMessageEvent(replyMessage);
+    return replyMessage;
+  } finally {
+    emitChatTyping(userId, AI_BOT_ALIAS_ID, false);
+  }
 }
 
 io.on("connection", (socket) => {
@@ -385,6 +449,9 @@ io.on("connection", (socket) => {
 
       const message = await createMessage(fromUserId, toUserId, messageText);
       await broadcastMessageEvent(message);
+      if (toUserId === AI_BOT_ALIAS_ID) {
+        await handleAiChatReply(fromUserId, messageText);
+      }
     } catch (error) {
       console.error("[socket] Failed to send chat message:", error);
     }
@@ -794,6 +861,9 @@ app.post("/api/messages/:userId", requireAuth, async (req, res) => {
   if (!text) return res.status(400).json({ message: "Message text is required" });
   const message = await createMessage(req.user._id, req.params.userId, text);
   await broadcastMessageEvent(message);
+  if (req.params.userId === AI_BOT_ALIAS_ID) {
+    await handleAiChatReply(req.user._id, text);
+  }
   res.json(message);
 });
 
@@ -807,6 +877,7 @@ async function bootstrapDatabase() {
       console.log(`[startup] Database bootstrap attempt ${attempt}/${DB_BOOT_RETRIES}`);
       await ensureDatabaseConnection();
       await runMigrationsWithRetry({ retries: 1 });
+      await ensureAiBotUser();
       state.ready = true;
       state.booting = false;
       state.lastError = null;

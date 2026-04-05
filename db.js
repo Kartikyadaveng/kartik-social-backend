@@ -1,6 +1,13 @@
 const { Pool } = require("pg");
 const { v4: uuidv4 } = require("uuid");
 
+const AI_BOT_ALIAS_ID = "ai-bot";
+const AI_BOT_DB_ID = "11111111-1111-4111-8111-111111111111";
+const AI_BOT_USERNAME = "ai-bot";
+const AI_BOT_EMAIL = "ai-bot@kartik-social.local";
+const AI_BOT_NAME = "AI Assistant";
+const AI_BOT_AVATAR = createPlaceholderImage("AI", 210, 265);
+
 const databaseUrl = process.env.DATABASE_URL;
 
 if (!databaseUrl) {
@@ -39,8 +46,39 @@ function createPlaceholderImage(label, hueA, hueB) {
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
+function isAiBotId(id) {
+  return String(id || "").trim() === AI_BOT_ALIAS_ID || String(id || "").trim() === AI_BOT_DB_ID;
+}
+
+function createAiBotUser() {
+  return {
+    _id: AI_BOT_ALIAS_ID,
+    username: AI_BOT_USERNAME,
+    displayName: AI_BOT_NAME,
+    email: AI_BOT_EMAIL,
+    avatar: AI_BOT_AVATAR,
+    bio: "Friendly AI assistant inside the app.",
+    followers: [],
+    following: [],
+    isOnline: true,
+    lastSeen: new Date().toISOString(),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function toDatabaseUserId(id) {
+  return isAiBotId(id) ? AI_BOT_DB_ID : id;
+}
+
 function rowToUser(row) {
   if (!row) return null;
+  if (isAiBotId(row.id)) {
+    return {
+      ...createAiBotUser(),
+      lastSeen: row.last_seen || new Date().toISOString(),
+      createdAt: row.created_at || new Date().toISOString(),
+    };
+  }
   return {
     _id: row.id,
     username: row.username,
@@ -62,6 +100,7 @@ function rowToPrivateUser(row) {
 }
 
 async function fetchUserById(id, client = pool) {
+  const normalizedId = toDatabaseUserId(id);
   const { rows } = await client.query(
     `
       SELECT
@@ -71,7 +110,7 @@ async function fetchUserById(id, client = pool) {
       FROM users u
       WHERE u.id = $1
     `,
-    [id]
+    [normalizedId]
   );
   return rowToPrivateUser(rows[0]);
 }
@@ -120,6 +159,27 @@ async function createUserRecord({ username, email, password, displayName, bio, a
     [id, username, email, password, displayName, bio, avatar, isOnline]
   );
   return fetchPublicUserById(id, client);
+}
+
+async function ensureAiBotUser(client = pool) {
+  await client.query(
+    `
+      INSERT INTO users (id, username, email, password, display_name, bio, avatar, is_online, last_seen, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NOW(), NOW())
+      ON CONFLICT (id) DO UPDATE
+      SET
+        username = EXCLUDED.username,
+        email = EXCLUDED.email,
+        display_name = EXCLUDED.display_name,
+        bio = EXCLUDED.bio,
+        avatar = EXCLUDED.avatar,
+        is_online = TRUE,
+        last_seen = NOW()
+    `,
+    [AI_BOT_DB_ID, AI_BOT_USERNAME, AI_BOT_EMAIL, "__ai_bot__", AI_BOT_NAME, "Friendly AI assistant inside the app.", AI_BOT_AVATAR]
+  );
+
+  return fetchPublicUserById(AI_BOT_ALIAS_ID, client);
 }
 
 async function markUserOnline(userId, client = pool) {
@@ -175,7 +235,17 @@ async function searchUsers(queryText, client = pool) {
     `,
     [`%${queryText.toLowerCase()}%`]
   );
-  return fetchUsersByIds(rows.map((row) => row.id), client);
+  const users = await fetchUsersByIds(rows.map((row) => row.id), client);
+  const normalizedQuery = queryText.toLowerCase();
+  if (
+    AI_BOT_NAME.toLowerCase().includes(normalizedQuery)
+    || AI_BOT_USERNAME.includes(normalizedQuery)
+    || "assistant ai bot".includes(normalizedQuery)
+  ) {
+    users.unshift(createAiBotUser());
+  }
+
+  return users.filter((user, index, all) => all.findIndex((candidate) => candidate?._id === user?._id) === index);
 }
 
 async function toggleFollow(userId, targetId, client = pool) {
@@ -482,28 +552,35 @@ const MESSAGE_SELECT = `
 `;
 
 async function getThread(userId, otherUserId, client = pool) {
-  await client.query(`UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`, [otherUserId, userId]);
-  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE (m.sender_id = $1 AND m.receiver_id = $2) OR (m.sender_id = $2 AND m.receiver_id = $1) ORDER BY m.created_at ASC`, [userId, otherUserId]);
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedOtherUserId = toDatabaseUserId(otherUserId);
+  await client.query(`UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`, [normalizedOtherUserId, normalizedUserId]);
+  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE (m.sender_id = $1 AND m.receiver_id = $2) OR (m.sender_id = $2 AND m.receiver_id = $1) ORDER BY m.created_at ASC`, [normalizedUserId, normalizedOtherUserId]);
   return rows.map(serializeMessage);
 }
 
 async function markThreadRead(userId, otherUserId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedOtherUserId = toDatabaseUserId(otherUserId);
   const result = await client.query(
     `UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`,
-    [otherUserId, userId]
+    [normalizedOtherUserId, normalizedUserId]
   );
 
   return result.rowCount;
 }
 
 async function createMessage(senderId, receiverId, text, client = pool) {
+  const normalizedSenderId = toDatabaseUserId(senderId);
+  const normalizedReceiverId = toDatabaseUserId(receiverId);
   const id = uuidv4();
-  await client.query(`INSERT INTO messages (id, sender_id, receiver_id, text, created_at, read) VALUES ($1, $2, $3, $4, NOW(), FALSE)`, [id, senderId, receiverId, text]);
+  await client.query(`INSERT INTO messages (id, sender_id, receiver_id, text, created_at, read) VALUES ($1, $2, $3, $4, NOW(), FALSE)`, [id, normalizedSenderId, normalizedReceiverId, text]);
   const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
   return serializeMessage(rows[0]);
 }
 
 async function getConversations(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
   const { rows } = await client.query(
     `
       WITH related AS (
@@ -525,15 +602,26 @@ async function getConversations(userId, client = pool) {
       LEFT JOIN unread ON unread.participant_id = latest.participant_id
       ORDER BY latest.created_at DESC
     `,
-    [userId]
+    [normalizedUserId]
   );
 
-  return Promise.all(rows.map(async (row) => ({
+  const conversations = await Promise.all(rows.map(async (row) => ({
     _id: row.participant_id,
     participant: await fetchPublicUserById(row.participant_id, client),
     lastMessage: serializeMessage((await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [row.message_id])).rows[0]),
     unreadCount: row.unread_count,
   })));
+
+  if (!conversations.some((conversation) => conversation.participant?._id === AI_BOT_ALIAS_ID)) {
+    conversations.unshift({
+      _id: AI_BOT_ALIAS_ID,
+      participant: createAiBotUser(),
+      lastMessage: null,
+      unreadCount: 0,
+    });
+  }
+
+  return conversations;
 }
 module.exports = {
   pool,
@@ -546,6 +634,7 @@ module.exports = {
   markUserOnline,
   markUserOffline,
   createUserRecord,
+  ensureAiBotUser,
   updateUserProfile,
   deleteUserAccount,
   getStories,
@@ -565,4 +654,6 @@ module.exports = {
   markThreadRead,
   createMessage,
   getConversations,
+  AI_BOT_ALIAS_ID,
+  AI_BOT_NAME,
 };
