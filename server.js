@@ -36,6 +36,11 @@ const {
   createMessage,
   getConversations,
 } = require("./db");
+const {
+  generateGeminiReply,
+  getGeminiApiKey,
+  getGeminiModelOverride,
+} = require("./gemini");
 const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
@@ -54,16 +59,8 @@ const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_API_KEY &&
   process.env.CLOUDINARY_API_SECRET
 );
-const GEMINI_MODEL_ALIASES = {
-  "gemini-pro": "gemini-1.5-flash",
-};
-const geminiApiKey = String(
-  process.env.GEMINI_API_KEY ||
-  process.env.GOOGLE_API_KEY ||
-  ""
-).trim();
-const configuredGeminiModel = String(process.env.GEMINI_MODEL || "gemini-1.5-flash").trim();
-const geminiModel = GEMINI_MODEL_ALIASES[configuredGeminiModel] || configuredGeminiModel;
+const geminiApiKey = getGeminiApiKey();
+const configuredGeminiModel = getGeminiModelOverride();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
@@ -279,81 +276,6 @@ async function uploadFileToCloudinary(file, options = {}) {
     });
     throw error;
   }
-}
-
-async function generateGeminiText(prompt) {
-  if (!geminiApiKey) {
-    const error = new Error("Gemini API key is missing on the server");
-    error.statusCode = 503;
-    throw error;
-  }
-
-  const attemptedModels = [geminiModel, "gemini-2.0-flash-lite"].filter(
-    (model, index, models) => Boolean(model) && models.indexOf(model) === index
-  );
-
-  for (const model of attemptedModels) {
-    let response;
-    try {
-      response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [{ text: prompt }],
-              },
-            ],
-          }),
-        }
-      );
-    } catch (cause) {
-      const error = new Error("Gemini request could not reach Google");
-      error.statusCode = 502;
-      error.cause = cause;
-      throw error;
-    }
-
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      console.error("[ai] Gemini request failed:", {
-        status: response.status,
-        statusText: response.statusText,
-        model,
-        payload,
-      });
-
-      const isModelLookupFailure = response.status === 404;
-      if (isModelLookupFailure && model !== attemptedModels[attemptedModels.length - 1]) {
-        continue;
-      }
-
-      const error = new Error(payload?.error?.message || "Gemini request failed");
-      error.statusCode = isModelLookupFailure ? 502 : response.status;
-      throw error;
-    }
-
-    const text = payload?.candidates?.[0]?.content?.parts
-      ?.map((part) => part?.text || "")
-      .join("")
-      .trim();
-
-    if (!text) {
-      const error = new Error("Gemini returned an empty response");
-      error.statusCode = 502;
-      throw error;
-    }
-
-    return { text, model };
-  }
-
-  const error = new Error("Gemini request failed");
-  error.statusCode = 502;
-  throw error;
 }
 
 function runSingleFileUpload(fieldName) {
@@ -629,10 +551,10 @@ app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await sea
 app.post("/api/ai/chat", requireAuth, async (req, res) => {
   try {
     const mode = String(req.body?.mode || "chat").trim();
-    const input = String(req.body?.input || "").trim();
+    const input = String(req.body?.message || req.body?.input || "").trim();
 
     if (!input) {
-      return res.status(400).json({ message: "AI input is required" });
+      return res.status(400).json({ message: "AI message is required" });
     }
 
     let prompt = input;
@@ -644,18 +566,23 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
       prompt = `You are an assistant inside a social app. Respond clearly and concisely.\n\nUser: ${input}`;
     }
 
-    const result = await generateGeminiText(prompt);
-    return res.json({ text: result.text, model: result.model });
+    const result = await generateGeminiReply(prompt);
+    return res.json({
+      reply: result.reply,
+      text: result.reply,
+      model: result.model,
+    });
   } catch (error) {
     console.error("[ai] Chat failed:", {
       message: error?.message,
       statusCode: error?.statusCode,
-      model: geminiModel,
+      code: error?.code,
+      attemptedModels: error?.attemptedModels || [],
       cause: error?.cause || null,
     });
     return res.status(error?.statusCode || 500).json({
       message: error?.message || "AI request failed",
-      model: geminiModel,
+      attemptedModels: error?.attemptedModels || [],
       configured: Boolean(geminiApiKey),
     });
   }
@@ -909,7 +836,7 @@ async function start() {
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
     cloudinaryConfigured,
     geminiConfigured: Boolean(geminiApiKey),
-    geminiModel,
+    geminiModelOverride: configuredGeminiModel || null,
     missingCloudinaryEnvVars,
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
