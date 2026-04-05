@@ -4,7 +4,7 @@ const { v4: uuidv4 } = require("uuid");
 const AI_BOT_ALIAS_ID = "ai-bot";
 const AI_BOT_DB_ID = "11111111-1111-4111-8111-111111111111";
 const AI_BOT_USERNAME = "ai-bot";
-const AI_BOT_EMAIL = "ai-bot@kartik-social.local";
+const AI_BOT_EMAIL = "ai-bot@spark-app.local";
 const AI_BOT_NAME = "AI Assistant";
 const AI_BOT_AVATAR = createPlaceholderImage("AI", 210, 265);
 

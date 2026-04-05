@@ -49,7 +49,7 @@ const app = express();
 const server = http.createServer(app);
 const PORT = Number.parseInt(process.env.PORT || "5000", 10);
 const HOST = "0.0.0.0";
-const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "https://kartik-social-api.onrender.com";
+const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "https://spark-app-api.onrender.com";
 const DB_BOOT_RETRIES = Math.max(1, Number.parseInt(process.env.DB_BOOT_RETRIES || "20", 10));
 const DB_BOOT_DELAY_MS = Math.max(1000, Number.parseInt(process.env.DB_BOOT_DELAY_MS || "5000", 10));
 const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
@@ -260,7 +260,7 @@ async function uploadFileToCloudinary(file, options = {}) {
 
   try {
     const result = await cloudinary.uploader.upload(dataUri, {
-      folder: "kartik-social/posts",
+      folder: "spark-app/posts",
       resource_type: "auto",
       ...options,
     });
@@ -725,7 +725,7 @@ app.post("/api/reels", requireAuth, async (req, res) => {
 
     const caption = String(req.body.caption || "").trim();
     const uploadedAsset = await uploadFileToCloudinary(req.file, {
-      folder: "kartik-social/reels",
+      folder: "spark-app/reels",
       resource_type: "video",
     });
 
