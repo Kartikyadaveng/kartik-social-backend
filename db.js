@@ -655,5 +655,6 @@ module.exports = {
   createMessage,
   getConversations,
   AI_BOT_ALIAS_ID,
+  AI_BOT_DB_ID,
   AI_BOT_NAME,
 };

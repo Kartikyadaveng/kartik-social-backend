@@ -43,6 +43,7 @@ const {
   getGeminiApiKey,
   getGeminiModelOverride,
 } = require("./gemini");
+const { createLogger, resetAllUserData } = require("./resetUserData");
 const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
@@ -63,6 +64,7 @@ const cloudinaryConfigured = Boolean(
 );
 const geminiApiKey = getGeminiApiKey();
 const configuredGeminiModel = getGeminiModelOverride();
+const adminSecret = String(process.env.ADMIN_SECRET || "").trim();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
@@ -225,6 +227,16 @@ async function requireAuth(req, res, next) {
     console.error("[auth] Failed to authenticate request:", error);
     return res.status(500).json({ message: "Authentication failed" });
   }
+}
+
+function isAdminRequest(req) {
+  const requestSecret = String(
+    req.body?.adminSecret ||
+    req.headers["x-admin-secret"] ||
+    ""
+  ).trim();
+
+  return req.user?.role === "admin" || Boolean(adminSecret && requestSecret === adminSecret);
 }
 
 function addMessageStream(userId, stream) {
@@ -615,6 +627,27 @@ app.get("/api/posts/reels", requireAuth, async (req, res) => {
   res.json(await getReelsPosts(offset, limit));
 });
 app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await searchPosts(String(req.query.q || "").trim())));
+app.post("/api/admin/reset", requireAuth, async (req, res) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ message: "Admin access required" });
+  }
+
+  if (String(req.body?.confirm || "").trim() !== "DELETE_ALL_DATA") {
+    return res.status(400).json({ message: "Confirmation phrase is invalid" });
+  }
+
+  try {
+    const logger = createLogger(
+      (message, details) => console.log(message, details),
+      (message, details) => console.error(message, details)
+    );
+    await resetAllUserData(logger);
+    return res.json({ success: true, message: "All user data deleted" });
+  } catch (error) {
+    console.error("[admin] Reset failed:", error);
+    return res.status(500).json({ message: "Reset failed. Check server logs for details." });
+  }
+});
 app.post("/api/ai/chat", requireAuth, async (req, res) => {
   try {
     const mode = String(req.body?.mode || "chat").trim();
