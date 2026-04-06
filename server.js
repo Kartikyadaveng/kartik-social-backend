@@ -40,6 +40,7 @@ const {
   setUserVerified,
   createPost,
   deletePost,
+  getPostDeletionDetails,
   toggleLike,
   addOrUpdateReaction,
   removeReaction,
@@ -249,6 +250,35 @@ async function requireAuth(req, res, next) {
 
 function isMultipartRequest(req) {
   return String(req.headers["content-type"] || "").toLowerCase().includes("multipart/form-data");
+}
+
+function inferCloudinaryResourceTypeFromUrl(url) {
+  const normalized = String(url || "").toLowerCase();
+  return normalized.includes("/video/") || normalized.match(/\.(mp4|mov|webm|m4v)(\?|$)/)
+    ? "video"
+    : "image";
+}
+
+function extractCloudinaryPublicId(url) {
+  if (!url || !String(url).includes("res.cloudinary.com")) {
+    return null;
+  }
+
+  const cleanUrl = String(url).split("?")[0];
+  const uploadMarker = "/upload/";
+  const uploadIndex = cleanUrl.indexOf(uploadMarker);
+  if (uploadIndex === -1) {
+    return null;
+  }
+
+  let path = cleanUrl.slice(uploadIndex + uploadMarker.length);
+  path = path.replace(/^v\d+\//, "");
+  const lastDotIndex = path.lastIndexOf(".");
+  if (lastDotIndex !== -1) {
+    path = path.slice(0, lastDotIndex);
+  }
+
+  return path || null;
 }
 
 function isAdminRequest(req) {
@@ -1097,6 +1127,57 @@ app.delete("/api/posts/:id", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("[posts] Delete failed:", error);
     return res.status(500).json({ message: "Post deletion failed" });
+  }
+});
+app.delete("/api/reels/:id", requireAuth, async (req, res) => {
+  try {
+    const reel = await getPostDeletionDetails(req.params.id);
+
+    if (!reel || !Array.isArray(reel.media) || !reel.media.some((item) => item?.type === "video")) {
+      return res.status(404).json({ message: "Reel not found" });
+    }
+
+    if (reel.authorId !== req.user._id) {
+      return res.status(403).json({ message: "You can only delete your own reels" });
+    }
+
+    const result = await deletePost(req.params.id, req.user._id);
+    if (!result.ok) {
+      if (result.reason === "not_found") {
+        return res.status(404).json({ message: "Reel not found" });
+      }
+
+      if (result.reason === "forbidden") {
+        return res.status(403).json({ message: "You can only delete your own reels" });
+      }
+    }
+
+    const videoUrls = reel.media
+      .filter((item) => item?.type === "video" && item?.url)
+      .map((item) => item.url);
+
+    await Promise.all(
+      videoUrls.map(async (url) => {
+        const publicId = extractCloudinaryPublicId(url);
+        if (!publicId || !cloudinaryConfigured) {
+          return;
+        }
+
+        try {
+          await cloudinary.uploader.destroy(publicId, {
+            resource_type: inferCloudinaryResourceTypeFromUrl(url),
+            invalidate: true,
+          });
+        } catch (issue) {
+          console.error("[reels] Cloudinary delete failed:", { publicId, issue });
+        }
+      })
+    );
+
+    return res.json({ success: true, message: "Reel deleted successfully" });
+  } catch (error) {
+    console.error("[reels] Delete failed:", error);
+    return res.status(500).json({ message: "Reel deletion failed" });
   }
 });
 app.post("/api/posts/:id/like", requireAuth, async (req, res) => {

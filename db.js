@@ -985,6 +985,38 @@ async function deletePost(postId, userId, client = pool) {
   return { ok: true };
 }
 
+async function getPostDeletionDetails(postId, client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        COALESCE(
+          json_agg(
+            json_build_object('url', pm.url, 'type', pm.type)
+            ORDER BY pm.position ASC, pm.id ASC
+          ) FILTER (WHERE pm.id IS NOT NULL),
+          '[]'::json
+        ) AS media
+      FROM posts p
+      LEFT JOIN post_media pm ON pm.post_id = p.id
+      WHERE p.id = $1
+      GROUP BY p.id, p.author_id
+    `,
+    [postId]
+  );
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return {
+    id: rows[0].id,
+    authorId: rows[0].author_id,
+    media: rows[0].media || [],
+  };
+}
+
 async function toggleLike(postId, userId, client = pool) {
   const target = await resolveReactionTarget({ postId }, client);
   const normalizedUserId = toDatabaseUserId(userId);
@@ -1157,6 +1189,7 @@ module.exports = {
   setUserVerified,
   createPost,
   deletePost,
+  getPostDeletionDetails,
   toggleLike,
   addOrUpdateReaction,
   removeReaction,
