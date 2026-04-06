@@ -43,7 +43,12 @@ const {
   getGeminiApiKey,
   getGeminiModelOverride,
 } = require("./gemini");
-const { createLogger, resetAllUserData } = require("./resetUserData");
+const {
+  createLogger,
+  deleteUserData,
+  listAdminUsers,
+  resetAllUserData,
+} = require("./resetUserData");
 const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
@@ -646,6 +651,41 @@ app.post("/api/admin/reset", requireAuth, async (req, res) => {
   } catch (error) {
     console.error("[admin] Reset failed:", error);
     return res.status(500).json({ message: "Reset failed. Check server logs for details." });
+  }
+});
+app.get("/api/admin/users", requireAuth, async (req, res) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ message: "Admin access required" });
+  }
+
+  try {
+    return res.json(await listAdminUsers());
+  } catch (error) {
+    console.error("[admin] Failed to list users:", error);
+    return res.status(500).json({ message: "Failed to load users" });
+  }
+});
+app.delete("/api/admin/users/:id", requireAuth, async (req, res) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ message: "Admin access required" });
+  }
+
+  if (req.params.id === AI_BOT_ALIAS_ID) {
+    return res.status(400).json({ message: "AI assistant cannot be deleted" });
+  }
+
+  try {
+    const logger = createLogger(
+      (message, details) => console.log(message, details),
+      (message, details) => console.error(message, details)
+    );
+    await deleteUserData(req.params.id, logger);
+    return res.json({ success: true, message: "User and all data deleted" });
+  } catch (error) {
+    console.error("[admin] Failed to delete user:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Failed to delete user",
+    });
   }
 });
 app.post("/api/ai/chat", requireAuth, async (req, res) => {
