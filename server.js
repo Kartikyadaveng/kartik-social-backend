@@ -159,6 +159,16 @@ const upload = multer({
     fileSize: 100 * 1024 * 1024,
   },
 });
+const MAX_SOUND_SIZE_BYTES = 25 * 1024 * 1024;
+const ALLOWED_SOUND_MIME_TYPES = new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/vnd.wave",
+  "audio/aac",
+  "audio/x-aac",
+]);
 app.use("/api", requireReady);
 
 const messageStreams = new Map();
@@ -760,7 +770,7 @@ app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await sea
 app.get("/api/sounds", requireAuth, async (_req, res) => {
   res.json(await listSounds());
 });
-app.post("/api/sounds", requireAuth, async (req, res) => {
+async function handleAdminSoundUpload(req, res) {
   if (!isAdminRequest(req)) {
     return res.status(403).json({ message: "Admin access required" });
   }
@@ -772,8 +782,12 @@ app.post("/api/sounds", requireAuth, async (req, res) => {
       return res.status(400).json({ message: "Sound file is required" });
     }
 
-    if (!req.file.mimetype.startsWith("audio/")) {
-      return res.status(400).json({ message: "Only audio files can be uploaded as sounds" });
+    if (!ALLOWED_SOUND_MIME_TYPES.has(String(req.file.mimetype || "").toLowerCase())) {
+      return res.status(400).json({ message: "Only MP3, WAV, and AAC files are supported" });
+    }
+
+    if (req.file.size > MAX_SOUND_SIZE_BYTES) {
+      return res.status(400).json({ message: "Sound files must be 25MB or smaller" });
     }
 
     const title = String(req.body?.title || "").trim();
@@ -792,12 +806,18 @@ app.post("/api/sounds", requireAuth, async (req, res) => {
       duration: uploadedAudio?.duration || 0,
     });
 
-    return res.status(201).json(sound);
+    return res.status(201).json({ success: true, sound });
   } catch (error) {
     console.error("[sounds] Create failed:", error);
+    if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
+      return res.status(400).json({ message: "Sound files must be 25MB or smaller" });
+    }
+
     return res.status(error?.statusCode || 500).json({ message: error?.message || "Sound upload failed" });
   }
-});
+}
+app.post("/api/sounds", requireAuth, handleAdminSoundUpload);
+app.post("/api/admin/sounds", requireAuth, handleAdminSoundUpload);
 app.post("/api/admin/reset", requireAuth, async (req, res) => {
   if (!isAdminRequest(req)) {
     return res.status(403).json({ message: "Admin access required" });
