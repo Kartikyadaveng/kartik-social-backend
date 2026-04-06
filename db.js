@@ -748,6 +748,32 @@ async function getUserPosts(userId, viewerId = null, client = pool) {
   );
 }
 
+async function getUserReels(userId, viewerId = null, client = pool) {
+  return fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.sound_id,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      WHERE p.author_id = $1
+        AND EXISTS (
+          SELECT 1
+          FROM post_media pm
+          WHERE pm.post_id = p.id AND pm.type = 'video'
+        )
+      ORDER BY p.created_at DESC
+    `,
+    [userId],
+    client,
+    viewerId
+  );
+}
+
 async function getUserComments(userId, viewerId = null, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   const { rows } = await client.query(
@@ -1121,6 +1147,7 @@ module.exports = {
   getReelsPosts,
   searchPosts,
   getUserPosts,
+  getUserReels,
   getUserComments,
   getLikedPosts,
   getFollowersList,

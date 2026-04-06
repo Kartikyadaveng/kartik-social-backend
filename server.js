@@ -30,6 +30,7 @@ const {
   getReelsPosts,
   searchPosts,
   getUserPosts,
+  getUserReels,
   getUserComments,
   getLikedPosts,
   getFollowersList,
@@ -681,8 +682,20 @@ app.get("/api/users/me/comments", requireAuth, async (req, res) => res.json(awai
 app.get("/api/users/me/likes", requireAuth, async (req, res) => res.json(await getLikedPosts(req.user._id, req.user._id)));
 app.get("/api/users/me/followers", requireAuth, async (req, res) => res.json(await getFollowersList(req.user._id)));
 app.get("/api/users/me/following", requireAuth, async (req, res) => res.json(await getFollowingList(req.user._id)));
+app.get("/api/users/:id/posts", requireAuth, async (req, res) => {
+  res.json(await getUserPosts(req.params.id, req.user._id));
+});
+app.get("/api/users/:id/reels", requireAuth, async (req, res) => {
+  res.json(await getUserReels(req.params.id, req.user._id));
+});
+app.get("/api/users/:id/followers", requireAuth, async (req, res) => {
+  res.json(await getFollowersList(req.params.id));
+});
+app.get("/api/users/:id/following", requireAuth, async (req, res) => {
+  res.json(await getFollowingList(req.params.id));
+});
 app.get("/api/users/:id", requireAuth, async (req, res) => {
-  const profile = await fetchPublicUserById(req.params.id);
+  const profile = await getUserProfileSummary(req.params.id);
   if (!profile) return res.status(404).json({ message: "User not found" });
   res.json(profile);
 });
