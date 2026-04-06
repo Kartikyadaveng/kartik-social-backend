@@ -58,6 +58,7 @@ function createAiBotUser() {
     email: AI_BOT_EMAIL,
     avatar: AI_BOT_AVATAR,
     bio: "Friendly AI assistant inside the app.",
+    isVerified: false,
     followers: [],
     following: [],
     isOnline: true,
@@ -84,6 +85,7 @@ function rowToUser(row) {
     username: row.username,
     displayName: row.display_name,
     email: row.email,
+    isVerified: Boolean(row.is_verified),
     avatar: row.avatar || "",
     bio: row.bio || "",
     followers: row.followers || [],
@@ -320,6 +322,7 @@ async function fetchCommentsForPost(postId, client = pool) {
         u.email,
         u.avatar,
         u.bio,
+        u.is_verified,
         u.is_online,
         u.last_seen,
         u.created_at AS user_created_at,
@@ -344,6 +347,7 @@ async function fetchCommentsForPost(postId, client = pool) {
       email: row.email,
       avatar: row.avatar,
       bio: row.bio,
+      is_verified: row.is_verified,
       followers: row.followers,
       following: row.following,
       is_online: row.is_online,
@@ -353,33 +357,230 @@ async function fetchCommentsForPost(postId, client = pool) {
   }));
 }
 
-async function hydratePosts(rows, client = pool) {
-  return Promise.all(
-    rows.map(async (row) => ({
-      _id: row.id,
-      author: await fetchPublicUserById(row.author_id, client),
-      caption: row.caption,
-      media: row.media || [],
-      video: (row.media || []).find((item) => item?.type === "video")?.url || "",
-      likes: row.likes || [],
-      comments: await fetchCommentsForPost(row.id, client),
-      createdAt: row.created_at,
-    }))
+const REACTION_TYPES = ["like", "love", "haha", "wow", "fire"];
+
+function createEmptyReactionCounts() {
+  return {
+    like: 0,
+    love: 0,
+    haha: 0,
+    wow: 0,
+    fire: 0,
+  };
+}
+
+function buildReactionSummary(counts, viewerReaction = null) {
+  const normalizedCounts = {
+    ...createEmptyReactionCounts(),
+    ...(counts || {}),
+  };
+
+  return {
+    counts: normalizedCounts,
+    total: Object.values(normalizedCounts).reduce((sum, value) => sum + Number(value || 0), 0),
+    viewerReaction: viewerReaction || null,
+  };
+}
+
+async function fetchSoundsByIds(soundIds, client = pool) {
+  const uniqueIds = Array.from(new Set(soundIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return new Map();
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT id, title, audio_url, duration, created_at
+      FROM sounds
+      WHERE id = ANY($1::uuid[])
+      ORDER BY created_at DESC
+    `,
+    [uniqueIds]
+  );
+
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      {
+        id: row.id,
+        title: row.title,
+        audioUrl: row.audio_url,
+        duration: Number(row.duration || 0),
+        createdAt: row.created_at,
+      },
+    ])
   );
 }
 
-async function fetchPosts(sql, params = [], client = pool) {
-  const { rows } = await client.query(sql, params);
-  return hydratePosts(rows, client);
+async function getReactionSummaryMap(contentIds, viewerId = null, client = pool) {
+  const uniqueIds = Array.from(new Set((contentIds || []).filter(Boolean)));
+  const summaryMap = new Map();
+
+  uniqueIds.forEach((contentId) => {
+    summaryMap.set(contentId, buildReactionSummary());
+  });
+
+  if (uniqueIds.length === 0) {
+    return summaryMap;
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT
+        COALESCE(post_id, reel_id) AS content_id,
+        type,
+        COUNT(*)::int AS count
+      FROM reactions
+      WHERE COALESCE(post_id, reel_id) = ANY($1::uuid[])
+      GROUP BY COALESCE(post_id, reel_id), type
+    `,
+    [uniqueIds]
+  );
+
+  rows.forEach((row) => {
+    const existing = summaryMap.get(row.content_id) || buildReactionSummary();
+    summaryMap.set(
+      row.content_id,
+      buildReactionSummary({
+        ...existing.counts,
+        [row.type]: Number(row.count || 0),
+      }, existing.viewerReaction)
+    );
+  });
+
+  if (!viewerId) {
+    return summaryMap;
+  }
+
+  const normalizedViewerId = toDatabaseUserId(viewerId);
+  const viewerRows = await client.query(
+    `
+      SELECT
+        COALESCE(post_id, reel_id) AS content_id,
+        type
+      FROM reactions
+      WHERE user_id = $2
+        AND COALESCE(post_id, reel_id) = ANY($1::uuid[])
+    `,
+    [uniqueIds, normalizedViewerId]
+  );
+
+  viewerRows.rows.forEach((row) => {
+    const existing = summaryMap.get(row.content_id) || buildReactionSummary();
+    summaryMap.set(row.content_id, buildReactionSummary(existing.counts, row.type));
+  });
+
+  return summaryMap;
 }
 
-async function getSinglePost(postId, client = pool) {
+async function isVideoContent(postId, client = pool) {
+  const { rowCount } = await client.query(
+    `
+      SELECT 1
+      FROM post_media
+      WHERE post_id = $1 AND type = 'video'
+      LIMIT 1
+    `,
+    [postId]
+  );
+
+  return rowCount > 0;
+}
+
+async function resolveReactionTarget({ postId = null, reelId = null, kind = null }, client = pool) {
+  const directPostId = String(postId || "").trim();
+  const directReelId = String(reelId || "").trim();
+
+  if (directPostId && directReelId) {
+    const error = new Error("Choose either a post or a reel");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (directPostId) {
+    if (kind === "reel") {
+      return { column: "reel_id", contentId: directPostId, kind: "reel" };
+    }
+
+    if (kind === "post") {
+      return { column: "post_id", contentId: directPostId, kind: "post" };
+    }
+
+    return (await isVideoContent(directPostId, client))
+      ? { column: "reel_id", contentId: directPostId, kind: "reel" }
+      : { column: "post_id", contentId: directPostId, kind: "post" };
+  }
+
+  if (directReelId) {
+    return { column: "reel_id", contentId: directReelId, kind: "reel" };
+  }
+
+  const error = new Error("A post or reel is required");
+  error.statusCode = 400;
+  throw error;
+}
+
+async function syncLegacyLikeRow(target, userId, reactionType, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+
+  if (reactionType === "like") {
+    await client.query(
+      `
+        INSERT INTO likes (post_id, user_id, created_at)
+        VALUES ($1, $2, NOW())
+        ON CONFLICT (post_id, user_id) DO NOTHING
+      `,
+      [target.contentId, normalizedUserId]
+    );
+    return;
+  }
+
+  await client.query(`DELETE FROM likes WHERE post_id = $1 AND user_id = $2`, [
+    target.contentId,
+    normalizedUserId,
+  ]);
+}
+
+async function hydratePosts(rows, client = pool, viewerId = null) {
+  const postIds = rows.map((row) => row.id);
+  const soundMap = await fetchSoundsByIds(rows.map((row) => row.sound_id), client);
+  const reactionMap = await getReactionSummaryMap(postIds, viewerId, client);
+
+  return Promise.all(
+    rows.map(async (row) => {
+      const reactionSummary = reactionMap.get(row.id) || buildReactionSummary();
+
+      return {
+        _id: row.id,
+        author: await fetchPublicUserById(row.author_id, client),
+        caption: row.caption,
+        media: row.media || [],
+        video: (row.media || []).find((item) => item?.type === "video")?.url || "",
+        sound: row.sound_id ? soundMap.get(row.sound_id) || null : null,
+        likes: row.likes || [],
+        reactions: reactionSummary.counts,
+        reactionTotal: reactionSummary.total,
+        viewerReaction: reactionSummary.viewerReaction,
+        comments: await fetchCommentsForPost(row.id, client),
+        createdAt: row.created_at,
+      };
+    })
+  );
+}
+
+async function fetchPosts(sql, params = [], client = pool, viewerId = null) {
+  const { rows } = await client.query(sql, params);
+  return hydratePosts(rows, client, viewerId);
+}
+
+async function getSinglePost(postId, viewerId = null, client = pool) {
   const posts = await fetchPosts(
     `
       SELECT
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -387,7 +588,8 @@ async function getSinglePost(postId, client = pool) {
       WHERE p.id = $1
     `,
     [postId],
-    client
+    client,
+    viewerId
   );
   return posts[0] || null;
 }
@@ -411,6 +613,7 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -424,7 +627,8 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
       LIMIT $1 OFFSET $2
     `,
     [limit, offset],
-    client
+    client,
+    userId
   );
 
   const total = totalResult.rows[0].total;
@@ -432,7 +636,7 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
   return { items, offset, nextOffset, hasMore: nextOffset < total, total };
 }
 
-async function getExplorePosts(offset, limit, client = pool) {
+async function getExplorePosts(offset, limit, viewerId = null, client = pool) {
   const totalResult = await client.query(`SELECT COUNT(*)::int AS total FROM posts`);
 
   const items = await fetchPosts(
@@ -441,6 +645,7 @@ async function getExplorePosts(offset, limit, client = pool) {
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -449,7 +654,8 @@ async function getExplorePosts(offset, limit, client = pool) {
       LIMIT $1 OFFSET $2
     `,
     [limit, offset],
-    client
+    client,
+    viewerId
   );
 
   const total = totalResult.rows[0].total;
@@ -457,7 +663,7 @@ async function getExplorePosts(offset, limit, client = pool) {
   return { items, offset, nextOffset, hasMore: nextOffset < total, total };
 }
 
-async function getReelsPosts(offset, limit, client = pool) {
+async function getReelsPosts(offset, limit, viewerId = null, client = pool) {
   const totalResult = await client.query(
     `
       SELECT COUNT(*)::int AS total
@@ -476,6 +682,7 @@ async function getReelsPosts(offset, limit, client = pool) {
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -489,7 +696,8 @@ async function getReelsPosts(offset, limit, client = pool) {
       LIMIT $1 OFFSET $2
     `,
     [limit, offset],
-    client
+    client,
+    viewerId
   );
 
   const total = totalResult.rows[0].total;
@@ -497,13 +705,14 @@ async function getReelsPosts(offset, limit, client = pool) {
   return { items, offset, nextOffset, hasMore: nextOffset < total, total };
 }
 
-async function searchPosts(queryText, client = pool) {
+async function searchPosts(queryText, viewerId = null, client = pool) {
   return fetchPosts(
     `
       SELECT
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -513,17 +722,19 @@ async function searchPosts(queryText, client = pool) {
       ORDER BY p.created_at DESC
     `,
     [`%${queryText.toLowerCase()}%`],
-    client
+    client,
+    viewerId
   );
 }
 
-async function getUserPosts(userId, client = pool) {
+async function getUserPosts(userId, viewerId = null, client = pool) {
   return fetchPosts(
     `
       SELECT
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -532,11 +743,12 @@ async function getUserPosts(userId, client = pool) {
       ORDER BY p.created_at DESC
     `,
     [userId],
-    client
+    client,
+    viewerId
   );
 }
 
-async function getUserComments(userId, client = pool) {
+async function getUserComments(userId, viewerId = null, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   const { rows } = await client.query(
     `
@@ -545,18 +757,7 @@ async function getUserComments(userId, client = pool) {
         c.text,
         c.created_at,
         p.id AS post_id,
-        p.author_id,
-        p.caption,
-        p.created_at AS post_created_at,
-        COALESCE(
-          (
-            SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC)
-            FROM post_media pm
-            WHERE pm.post_id = p.id
-          ),
-          '[]'::json
-        ) AS media,
-        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+        p.author_id
       FROM comments c
       JOIN posts p ON p.id = c.post_id
       WHERE c.author_id = $1
@@ -572,21 +773,12 @@ async function getUserComments(userId, client = pool) {
       text: row.text,
       createdAt: row.created_at,
       author,
-      post: {
-        _id: row.post_id,
-        author: await fetchPublicUserById(row.author_id, client),
-        caption: row.caption,
-        media: row.media || [],
-        video: (row.media || []).find((item) => item?.type === "video")?.url || "",
-        likes: row.likes || [],
-        comments: await fetchCommentsForPost(row.post_id, client),
-        createdAt: row.post_created_at,
-      },
+      post: await getSinglePost(row.post_id, viewerId, client),
     }))
   );
 }
 
-async function getLikedPosts(userId, client = pool) {
+async function getLikedPosts(userId, viewerId = null, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   return fetchPosts(
     `
@@ -594,6 +786,7 @@ async function getLikedPosts(userId, client = pool) {
         p.id,
         p.author_id,
         p.caption,
+        p.sound_id,
         p.created_at,
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
@@ -603,7 +796,8 @@ async function getLikedPosts(userId, client = pool) {
       ORDER BY liked.created_at DESC
     `,
     [normalizedUserId],
-    client
+    client,
+    viewerId
   );
 }
 
@@ -637,13 +831,118 @@ async function getFollowingList(userId, client = pool) {
   return fetchUsersByIds(rows.map((row) => row.id), client);
 }
 
-async function createPost({ authorId, caption, media }, client = pool) {
+async function listSounds(client = pool) {
+  const { rows } = await client.query(
+    `
+      SELECT id, title, audio_url, duration, created_at
+      FROM sounds
+      ORDER BY created_at DESC
+      LIMIT 50
+    `
+  );
+
+  return rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    audioUrl: row.audio_url,
+    duration: Number(row.duration || 0),
+    createdAt: row.created_at,
+  }));
+}
+
+async function createSound({ title, audioUrl, duration }, client = pool) {
+  const { rows } = await client.query(
+    `
+      INSERT INTO sounds (title, audio_url, duration, created_at)
+      VALUES ($1, $2, $3, NOW())
+      RETURNING id, title, audio_url, duration, created_at
+    `,
+    [title, audioUrl, duration]
+  );
+
+  const row = rows[0];
+  return {
+    id: row.id,
+    title: row.title,
+    audioUrl: row.audio_url,
+    duration: Number(row.duration || 0),
+    createdAt: row.created_at,
+  };
+}
+
+async function setUserVerified(userId, isVerified, client = pool) {
+  await client.query(`UPDATE users SET is_verified = $2 WHERE id = $1`, [userId, Boolean(isVerified)]);
+  return fetchPublicUserById(userId, client);
+}
+
+async function addOrUpdateReaction({ userId, postId = null, reelId = null, type, kind = null }, client = pool) {
+  if (!REACTION_TYPES.includes(type)) {
+    const error = new Error("Reaction type is invalid");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const target = await resolveReactionTarget({ postId, reelId, kind }, client);
+  const normalizedUserId = toDatabaseUserId(userId);
+
+  const existing = await client.query(
+    `
+      SELECT id, type
+      FROM reactions
+      WHERE user_id = $1 AND ${target.column} = $2
+      LIMIT 1
+    `,
+    [normalizedUserId, target.contentId]
+  );
+
+  if (existing.rowCount > 0) {
+    await client.query(`UPDATE reactions SET type = $1, created_at = NOW() WHERE id = $2`, [
+      type,
+      existing.rows[0].id,
+    ]);
+  } else {
+    await client.query(
+      `
+        INSERT INTO reactions (user_id, ${target.column}, type, created_at)
+        VALUES ($1, $2, $3, NOW())
+      `,
+      [normalizedUserId, target.contentId, type]
+    );
+  }
+
+  await syncLegacyLikeRow(target, normalizedUserId, type, client);
+  return getReactionDetails(target.contentId, target.kind, normalizedUserId, client);
+}
+
+async function removeReaction({ userId, postId = null, reelId = null, kind = null }, client = pool) {
+  const target = await resolveReactionTarget({ postId, reelId, kind }, client);
+  const normalizedUserId = toDatabaseUserId(userId);
+
+  await client.query(`DELETE FROM reactions WHERE user_id = $1 AND ${target.column} = $2`, [
+    normalizedUserId,
+    target.contentId,
+  ]);
+  await syncLegacyLikeRow(target, normalizedUserId, null, client);
+
+  return getReactionDetails(target.contentId, target.kind, normalizedUserId, client);
+}
+
+async function getReactionDetails(contentId, kind = null, viewerId = null, client = pool) {
+  const target = await resolveReactionTarget({ postId: contentId, kind }, client);
+  const summaryMap = await getReactionSummaryMap([target.contentId], viewerId, client);
+  return summaryMap.get(target.contentId) || buildReactionSummary();
+}
+
+async function createPost({ authorId, caption, media, soundId = null }, client = pool) {
   const postId = uuidv4();
-  await client.query(`INSERT INTO posts (id, author_id, caption, created_at) VALUES ($1, $2, $3, NOW())`, [postId, authorId, caption]);
+  await client.query(
+    `INSERT INTO posts (id, author_id, caption, sound_id, created_at) VALUES ($1, $2, $3, $4, NOW())`,
+    [postId, authorId, caption, soundId]
+  );
   for (let index = 0; index < media.length; index += 1) {
     await client.query(`INSERT INTO post_media (post_id, url, type, position) VALUES ($1, $2, $3, $4)`, [postId, media[index].url, media[index].type, index]);
   }
-  return getSinglePost(postId, client);
+  return getSinglePost(postId, authorId, client);
 }
 
 async function deletePost(postId, userId, client = pool) {
@@ -661,20 +960,43 @@ async function deletePost(postId, userId, client = pool) {
 }
 
 async function toggleLike(postId, userId, client = pool) {
-  const existing = await client.query(`SELECT 1 FROM likes WHERE post_id = $1 AND user_id = $2`, [postId, userId]);
-  if (existing.rowCount > 0) {
-    await client.query(`DELETE FROM likes WHERE post_id = $1 AND user_id = $2`, [postId, userId]);
+  const target = await resolveReactionTarget({ postId }, client);
+  const normalizedUserId = toDatabaseUserId(userId);
+  const existing = await client.query(
+    `
+      SELECT id, type
+      FROM reactions
+      WHERE user_id = $1 AND ${target.column} = $2
+      LIMIT 1
+    `,
+    [normalizedUserId, target.contentId]
+  );
+
+  if (existing.rowCount > 0 && existing.rows[0].type === "like") {
+    await client.query(`DELETE FROM reactions WHERE id = $1`, [existing.rows[0].id]);
+    await syncLegacyLikeRow(target, normalizedUserId, null, client);
+  } else if (existing.rowCount > 0) {
+    await client.query(`UPDATE reactions SET type = 'like', created_at = NOW() WHERE id = $1`, [existing.rows[0].id]);
+    await syncLegacyLikeRow(target, normalizedUserId, "like", client);
   } else {
-    await client.query(`INSERT INTO likes (post_id, user_id, created_at) VALUES ($1, $2, NOW())`, [postId, userId]);
+    await client.query(
+      `
+        INSERT INTO reactions (user_id, ${target.column}, type, created_at)
+        VALUES ($1, $2, 'like', NOW())
+      `,
+      [normalizedUserId, target.contentId]
+    );
+    await syncLegacyLikeRow(target, normalizedUserId, "like", client);
   }
-  return getSinglePost(postId, client);
+
+  return getSinglePost(postId, normalizedUserId, client);
 }
 
 async function addComment(postId, userId, text, client = pool) {
   const existing = await client.query(`SELECT 1 FROM posts WHERE id = $1`, [postId]);
   if (existing.rowCount === 0) return null;
   await client.query(`INSERT INTO comments (id, post_id, author_id, text, created_at) VALUES ($1, $2, $3, $4, NOW())`, [uuidv4(), postId, userId, text]);
-  return getSinglePost(postId, client);
+  return getSinglePost(postId, userId, client);
 }
 
 function serializeMessage(row) {
@@ -803,9 +1125,15 @@ module.exports = {
   getLikedPosts,
   getFollowersList,
   getFollowingList,
+  listSounds,
+  createSound,
+  setUserVerified,
   createPost,
   deletePost,
   toggleLike,
+  addOrUpdateReaction,
+  removeReaction,
+  getReactionDetails,
   addComment,
   getThread,
   markThreadRead,

@@ -34,9 +34,15 @@ const {
   getLikedPosts,
   getFollowersList,
   getFollowingList,
+  listSounds,
+  createSound,
+  setUserVerified,
   createPost,
   deletePost,
   toggleLike,
+  addOrUpdateReaction,
+  removeReaction,
+  getReactionDetails,
   addComment,
   getThread,
   markThreadRead,
@@ -670,9 +676,9 @@ app.get("/api/users/search", requireAuth, async (req, res) => {
   const queryText = String(req.query.q || "").trim();
   res.json(queryText ? await searchUsers(queryText) : []);
 });
-app.get("/api/users/me/posts", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
-app.get("/api/users/me/comments", requireAuth, async (req, res) => res.json(await getUserComments(req.user._id)));
-app.get("/api/users/me/likes", requireAuth, async (req, res) => res.json(await getLikedPosts(req.user._id)));
+app.get("/api/users/me/posts", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
+app.get("/api/users/me/comments", requireAuth, async (req, res) => res.json(await getUserComments(req.user._id, req.user._id)));
+app.get("/api/users/me/likes", requireAuth, async (req, res) => res.json(await getLikedPosts(req.user._id, req.user._id)));
 app.get("/api/users/me/followers", requireAuth, async (req, res) => res.json(await getFollowersList(req.user._id)));
 app.get("/api/users/me/following", requireAuth, async (req, res) => res.json(await getFollowingList(req.user._id)));
 app.get("/api/users/:id", requireAuth, async (req, res) => {
@@ -695,19 +701,60 @@ app.get("/api/posts/feed", requireAuth, async (req, res) => {
 app.get("/api/posts/explore", requireAuth, async (req, res) => {
   const offset = Math.max(0, Number.parseInt(String(req.query.offset || "0"), 10) || 0);
   const limit = Math.max(1, Number.parseInt(String(req.query.limit || "9"), 10) || 9);
-  res.json(await getExplorePosts(offset, limit));
+  res.json(await getExplorePosts(offset, limit, req.user._id));
 });
 app.get("/api/reels", requireAuth, async (req, res) => {
   const offset = Math.max(0, Number.parseInt(String(req.query.offset || "0"), 10) || 0);
   const limit = Math.max(1, Number.parseInt(String(req.query.limit || "4"), 10) || 4);
-  res.json(await getReelsPosts(offset, limit));
+  res.json(await getReelsPosts(offset, limit, req.user._id));
 });
 app.get("/api/posts/reels", requireAuth, async (req, res) => {
   const offset = Math.max(0, Number.parseInt(String(req.query.offset || "0"), 10) || 0);
   const limit = Math.max(1, Number.parseInt(String(req.query.limit || "4"), 10) || 4);
-  res.json(await getReelsPosts(offset, limit));
+  res.json(await getReelsPosts(offset, limit, req.user._id));
 });
-app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await searchPosts(String(req.query.q || "").trim())));
+app.get("/api/posts/search", requireAuth, async (req, res) => res.json(await searchPosts(String(req.query.q || "").trim(), req.user._id)));
+app.get("/api/sounds", requireAuth, async (_req, res) => {
+  res.json(await listSounds());
+});
+app.post("/api/sounds", requireAuth, async (req, res) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ message: "Admin access required" });
+  }
+
+  try {
+    await runSingleFileUpload("audio")(req, res);
+
+    if (!req.file) {
+      return res.status(400).json({ message: "Sound file is required" });
+    }
+
+    if (!req.file.mimetype.startsWith("audio/")) {
+      return res.status(400).json({ message: "Only audio files can be uploaded as sounds" });
+    }
+
+    const title = String(req.body?.title || "").trim();
+    if (!title) {
+      return res.status(400).json({ message: "Sound title is required" });
+    }
+
+    const uploadedAudio = await uploadFileToCloudinary(req.file, {
+      folder: "spark-app/sounds",
+      resource_type: "video",
+    });
+
+    const sound = await createSound({
+      title,
+      audioUrl: uploadedAudio?.secure_url,
+      duration: uploadedAudio?.duration || 0,
+    });
+
+    return res.status(201).json(sound);
+  } catch (error) {
+    console.error("[sounds] Create failed:", error);
+    return res.status(error?.statusCode || 500).json({ message: error?.message || "Sound upload failed" });
+  }
+});
 app.post("/api/admin/reset", requireAuth, async (req, res) => {
   if (!isAdminRequest(req)) {
     return res.status(403).json({ message: "Admin access required" });
@@ -764,6 +811,32 @@ app.delete("/api/admin/users/:id", requireAuth, async (req, res) => {
     });
   }
 });
+app.put("/api/admin/users/:id/verify", requireAuth, async (req, res) => {
+  if (!isAdminRequest(req)) {
+    return res.status(403).json({ message: "Admin access required" });
+  }
+
+  try {
+    const requestedValue = req.body?.isVerified;
+    const currentUser = await fetchPublicUserById(req.params.id);
+    if (!currentUser) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    const nextValue =
+      typeof requestedValue === "boolean"
+        ? requestedValue
+        : !Boolean(currentUser.isVerified);
+
+    const updatedUser = await setUserVerified(req.params.id, nextValue);
+    return res.json(updatedUser);
+  } catch (error) {
+    console.error("[admin] Failed to toggle verification:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Verification update failed",
+    });
+  }
+});
 app.post("/api/ai/chat", requireAuth, async (req, res) => {
   try {
     const mode = String(req.body?.mode || "chat").trim();
@@ -803,8 +876,8 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
     });
   }
 });
-app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
-app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id)));
+app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
+app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id, req.user._id)));
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
   try {
     console.log("[posts] Upload started", {
@@ -873,6 +946,7 @@ app.post("/api/reels", requireAuth, async (req, res) => {
     }
 
     const caption = String(req.body.caption || "").trim();
+    const soundId = String(req.body?.soundId || "").trim() || null;
     const uploadedAsset = await uploadFileToCloudinary(req.file, {
       folder: "spark-app/reels",
       resource_type: "video",
@@ -895,6 +969,7 @@ app.post("/api/reels", requireAuth, async (req, res) => {
     const createdReel = await createPost({
       authorId: req.user._id,
       caption,
+      soundId,
       media: [
         {
           url: uploadedAsset.secure_url,
@@ -936,6 +1011,58 @@ app.post("/api/reels", requireAuth, async (req, res) => {
     return res.status(error?.http_code || 500).json({
       message: error?.message || "Reel upload failed",
       details: error?.error?.message || error?.error?.error?.message || null,
+    });
+  }
+});
+app.post("/api/reactions", requireAuth, async (req, res) => {
+  try {
+    const type = String(req.body?.type || "").trim();
+    const summary = await addOrUpdateReaction({
+      userId: req.user._id,
+      postId: req.body?.postId,
+      reelId: req.body?.reelId,
+      kind: req.body?.kind,
+      type,
+    });
+
+    return res.json(summary);
+  } catch (error) {
+    console.error("[reactions] Upsert failed:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Reaction update failed",
+    });
+  }
+});
+app.delete("/api/reactions", requireAuth, async (req, res) => {
+  try {
+    const summary = await removeReaction({
+      userId: req.user._id,
+      postId: req.body?.postId,
+      reelId: req.body?.reelId,
+      kind: req.body?.kind,
+    });
+
+    return res.json(summary);
+  } catch (error) {
+    console.error("[reactions] Delete failed:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Reaction removal failed",
+    });
+  }
+});
+app.get("/api/reactions/:contentId", requireAuth, async (req, res) => {
+  try {
+    const summary = await getReactionDetails(
+      req.params.contentId,
+      String(req.query.kind || "").trim() || null,
+      req.user._id
+    );
+
+    return res.json(summary);
+  } catch (error) {
+    console.error("[reactions] Read failed:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Reaction lookup failed",
     });
   }
 });

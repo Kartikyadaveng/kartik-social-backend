@@ -157,6 +157,9 @@ async function clearDatabaseData(logger) {
     logger.step("Deleting likes.");
     await client.query("DELETE FROM likes");
 
+    logger.step("Deleting reactions.");
+    await client.query("DELETE FROM reactions");
+
     logger.step("Deleting comments.");
     await client.query("DELETE FROM comments");
 
@@ -199,6 +202,7 @@ async function listAdminUsers(client = pool) {
   const { rows } = await client.query(
     `
       SELECT id, username, email, created_at
+           , is_verified
       FROM users
       WHERE id <> $1
       ORDER BY created_at DESC
@@ -210,6 +214,7 @@ async function listAdminUsers(client = pool) {
     id: row.id,
     username: row.username,
     email: row.email,
+    isVerified: Boolean(row.is_verified),
     createdAt: row.created_at,
   }));
 }
@@ -273,6 +278,17 @@ async function deleteUserData(userId, logger = createLogger()) {
         DELETE FROM likes
         WHERE user_id = $1
            OR post_id IN (SELECT id FROM posts WHERE author_id = $1)
+      `,
+      [userId]
+    );
+
+    logger.step(`Deleting reactions for user ${userId}.`);
+    await client.query(
+      `
+        DELETE FROM reactions
+        WHERE user_id = $1
+           OR post_id IN (SELECT id FROM posts WHERE author_id = $1)
+           OR reel_id IN (SELECT id FROM posts WHERE author_id = $1)
       `,
       [userId]
     );
