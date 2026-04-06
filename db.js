@@ -190,24 +190,74 @@ async function markUserOffline(userId, client = pool) {
   await client.query(`UPDATE users SET is_online = FALSE, last_seen = NOW() WHERE id = $1`, [userId]);
 }
 
-async function updateUserProfile(userId, { displayName, bio, avatar }, client = pool) {
+async function updateUserProfile(userId, { username, displayName, bio, avatar }, client = pool) {
+  const normalizedUsername =
+    typeof username === "string" && username.trim()
+      ? username.trim().toLowerCase()
+      : null;
+
+  if (normalizedUsername) {
+    const existing = await client.query(
+      `SELECT 1 FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2 LIMIT 1`,
+      [normalizedUsername, userId]
+    );
+
+    if (existing.rowCount > 0) {
+      const error = new Error("Username is already taken");
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+
   await client.query(
     `
       UPDATE users
       SET
-        display_name = COALESCE($2, display_name),
-        bio = COALESCE($3, bio),
-        avatar = COALESCE($4, avatar)
+        username = COALESCE($2, username),
+        display_name = COALESCE($3, display_name),
+        bio = COALESCE($4, bio),
+        avatar = COALESCE($5, avatar)
       WHERE id = $1
     `,
     [
       userId,
+      normalizedUsername,
       typeof displayName === "string" && displayName.trim() ? displayName.trim() : null,
       typeof bio === "string" ? bio.trim() : null,
       typeof avatar === "string" && avatar.trim() ? avatar.trim() : null,
     ]
   );
   return fetchPublicUserById(userId, client);
+}
+
+async function updateUserPassword(userId, passwordHash, client = pool) {
+  await client.query(`UPDATE users SET password = $2 WHERE id = $1`, [userId, passwordHash]);
+}
+
+async function getUserProfileSummary(userId, client = pool) {
+  const user = await fetchPublicUserById(userId, client);
+  if (!user) {
+    return null;
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT
+        (SELECT COUNT(*)::int FROM posts WHERE author_id = $1) AS posts_count,
+        (SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS followers_count,
+        (SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count
+    `,
+    [toDatabaseUserId(userId)]
+  );
+
+  return {
+    ...user,
+    stats: {
+      posts: rows[0]?.posts_count || 0,
+      followers: rows[0]?.followers_count || 0,
+      following: rows[0]?.following_count || 0,
+    },
+  };
 }
 
 async function deleteUserAccount(userId, client = pool) {
@@ -486,6 +536,107 @@ async function getUserPosts(userId, client = pool) {
   );
 }
 
+async function getUserComments(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT
+        c.id,
+        c.text,
+        c.created_at,
+        p.id AS post_id,
+        p.author_id,
+        p.caption,
+        p.created_at AS post_created_at,
+        COALESCE(
+          (
+            SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC)
+            FROM post_media pm
+            WHERE pm.post_id = p.id
+          ),
+          '[]'::json
+        ) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM comments c
+      JOIN posts p ON p.id = c.post_id
+      WHERE c.author_id = $1
+      ORDER BY c.created_at DESC
+    `,
+    [normalizedUserId]
+  );
+
+  const author = await fetchPublicUserById(normalizedUserId, client);
+  return Promise.all(
+    rows.map(async (row) => ({
+      _id: row.id,
+      text: row.text,
+      createdAt: row.created_at,
+      author,
+      post: {
+        _id: row.post_id,
+        author: await fetchPublicUserById(row.author_id, client),
+        caption: row.caption,
+        media: row.media || [],
+        video: (row.media || []).find((item) => item?.type === "video")?.url || "",
+        likes: row.likes || [],
+        comments: await fetchCommentsForPost(row.post_id, client),
+        createdAt: row.post_created_at,
+      },
+    }))
+  );
+}
+
+async function getLikedPosts(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  return fetchPosts(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
+        COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
+      FROM posts p
+      JOIN likes liked ON liked.post_id = p.id
+      WHERE liked.user_id = $1
+      ORDER BY liked.created_at DESC
+    `,
+    [normalizedUserId],
+    client
+  );
+}
+
+async function getFollowersList(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT follower_id AS id
+      FROM follows
+      WHERE following_id = $1
+      ORDER BY follower_id ASC
+    `,
+    [normalizedUserId]
+  );
+
+  return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
+async function getFollowingList(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT following_id AS id
+      FROM follows
+      WHERE follower_id = $1
+      ORDER BY following_id ASC
+    `,
+    [normalizedUserId]
+  );
+
+  return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
 async function createPost({ authorId, caption, media }, client = pool) {
   const postId = uuidv4();
   await client.query(`INSERT INTO posts (id, author_id, caption, created_at) VALUES ($1, $2, $3, NOW())`, [postId, authorId, caption]);
@@ -636,7 +787,9 @@ module.exports = {
   createUserRecord,
   ensureAiBotUser,
   updateUserProfile,
+  updateUserPassword,
   deleteUserAccount,
+  getUserProfileSummary,
   getStories,
   getOnlineUsers,
   searchUsers,
@@ -646,6 +799,10 @@ module.exports = {
   getReelsPosts,
   searchPosts,
   getUserPosts,
+  getUserComments,
+  getLikedPosts,
+  getFollowersList,
+  getFollowingList,
   createPost,
   deletePost,
   toggleLike,

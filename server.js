@@ -18,7 +18,9 @@ const {
   createUserRecord,
   ensureAiBotUser,
   updateUserProfile,
+  updateUserPassword,
   deleteUserAccount,
+  getUserProfileSummary,
   getStories,
   getOnlineUsers,
   searchUsers,
@@ -28,6 +30,10 @@ const {
   getReelsPosts,
   searchPosts,
   getUserPosts,
+  getUserComments,
+  getLikedPosts,
+  getFollowersList,
+  getFollowingList,
   createPost,
   deletePost,
   toggleLike,
@@ -232,6 +238,10 @@ async function requireAuth(req, res, next) {
     console.error("[auth] Failed to authenticate request:", error);
     return res.status(500).json({ message: "Authentication failed" });
   }
+}
+
+function isMultipartRequest(req) {
+  return String(req.headers["content-type"] || "").toLowerCase().includes("multipart/form-data");
 }
 
 function isAdminRequest(req) {
@@ -561,12 +571,73 @@ app.get("/api/auth/me", requireAuth, async (req, res) => {
   res.json(await fetchPublicUserById(req.user._id));
 });
 
-app.put("/api/auth/profile", requireAuth, async (req, res) => {
+async function handleProfileUpdate(req, res) {
   try {
-    res.json(await updateUserProfile(req.user._id, req.body));
+    if (isMultipartRequest(req)) {
+      await runSingleFileUpload("avatar")(req, res);
+    }
+
+    let avatarUrl =
+      typeof req.body?.avatar === "string" && req.body.avatar.trim()
+        ? req.body.avatar.trim()
+        : null;
+
+    if (req.file) {
+      if (!req.file.mimetype.startsWith("image/")) {
+        return res.status(400).json({ message: "Only image files can be used as profile pictures" });
+      }
+
+      const uploadedAvatar = await uploadFileToCloudinary(req.file, {
+        folder: "spark-app/avatars",
+        resource_type: "image",
+      });
+      avatarUrl = uploadedAvatar?.secure_url || avatarUrl;
+    }
+
+    return res.json(await updateUserProfile(req.user._id, {
+      username: req.body?.username,
+      displayName: req.body?.displayName,
+      bio: req.body?.bio,
+      avatar: avatarUrl,
+    }));
   } catch (error) {
     console.error("[profile] Update failed:", error);
-    res.status(500).json({ message: "Profile update failed" });
+    return res.status(error?.statusCode || 500).json({ message: error?.message || "Profile update failed" });
+  }
+}
+
+app.put("/api/auth/profile", requireAuth, handleProfileUpdate);
+app.get("/api/users/me", requireAuth, async (req, res) => {
+  const profile = await getUserProfileSummary(req.user._id);
+  if (!profile) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  return res.json(profile);
+});
+app.put("/api/users/me", requireAuth, handleProfileUpdate);
+app.put("/api/users/change-password", requireAuth, async (req, res) => {
+  try {
+    const oldPassword = String(req.body?.oldPassword || "");
+    const newPassword = String(req.body?.newPassword || "");
+
+    if (!oldPassword || !newPassword) {
+      return res.status(400).json({ message: "Old password and new password are required" });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({ message: "New password must be at least 6 characters" });
+    }
+
+    if (!(await bcrypt.compare(oldPassword, req.user.password))) {
+      return res.status(400).json({ message: "Current password is incorrect" });
+    }
+
+    await updateUserPassword(req.user._id, await bcrypt.hash(newPassword, 12));
+    return res.json({ success: true, message: "Password updated successfully" });
+  } catch (error) {
+    console.error("[profile] Change password failed:", error);
+    return res.status(500).json({ message: "Password update failed" });
   }
 });
 
@@ -599,6 +670,11 @@ app.get("/api/users/search", requireAuth, async (req, res) => {
   const queryText = String(req.query.q || "").trim();
   res.json(queryText ? await searchUsers(queryText) : []);
 });
+app.get("/api/users/me/posts", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id)));
+app.get("/api/users/me/comments", requireAuth, async (req, res) => res.json(await getUserComments(req.user._id)));
+app.get("/api/users/me/likes", requireAuth, async (req, res) => res.json(await getLikedPosts(req.user._id)));
+app.get("/api/users/me/followers", requireAuth, async (req, res) => res.json(await getFollowersList(req.user._id)));
+app.get("/api/users/me/following", requireAuth, async (req, res) => res.json(await getFollowingList(req.user._id)));
 app.get("/api/users/:id", requireAuth, async (req, res) => {
   const profile = await fetchPublicUserById(req.params.id);
   if (!profile) return res.status(404).json({ message: "User not found" });
