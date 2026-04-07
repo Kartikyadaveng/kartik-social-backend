@@ -164,6 +164,75 @@ async function userExists(username, email, client = pool) {
   return rows.length > 0;
 }
 
+async function saveEmailOtp(email, otp, expiresAt, client = pool) {
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  await client.query(`DELETE FROM email_otps WHERE LOWER(email) = LOWER($1)`, [normalizedEmail]);
+  await client.query(
+    `
+      INSERT INTO email_otps (id, email, otp, expires_at, attempt_count, verified_at, consumed_at, created_at)
+      VALUES ($1, $2, $3, $4, 0, NULL, NULL, NOW())
+    `,
+    [uuidv4(), normalizedEmail, otp, expiresAt]
+  );
+}
+
+async function getEmailOtpRecord(email, client = pool) {
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  const { rows } = await client.query(
+    `
+      SELECT *
+      FROM email_otps
+      WHERE LOWER(email) = LOWER($1)
+      ORDER BY created_at DESC
+      LIMIT 1
+    `,
+    [normalizedEmail]
+  );
+  return rows[0] || null;
+}
+
+async function incrementEmailOtpAttempt(id, nextAttempts, client = pool) {
+  await client.query(
+    `
+      UPDATE email_otps
+      SET
+        attempt_count = $2,
+        consumed_at = CASE WHEN $2 >= 3 THEN NOW() ELSE consumed_at END
+      WHERE id = $1
+    `,
+    [id, nextAttempts]
+  );
+}
+
+async function markEmailOtpVerified(id, client = pool) {
+  await client.query(`UPDATE email_otps SET verified_at = NOW() WHERE id = $1`, [id]);
+}
+
+async function consumeVerifiedEmailOtp(email, client = pool) {
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  const { rows } = await client.query(
+    `
+      SELECT *
+      FROM email_otps
+      WHERE LOWER(email) = LOWER($1)
+        AND verified_at IS NOT NULL
+        AND consumed_at IS NULL
+        AND expires_at > NOW()
+      ORDER BY created_at DESC
+      LIMIT 1
+    `,
+    [normalizedEmail]
+  );
+
+  const record = rows[0] || null;
+  if (!record) {
+    return null;
+  }
+
+  await client.query(`UPDATE email_otps SET consumed_at = NOW() WHERE id = $1`, [record.id]);
+  return record;
+}
+
 async function createUserRecord({ username, email, password, displayName, bio, avatar, isOnline }, client = pool) {
   const id = uuidv4();
   await client.query(
@@ -1291,6 +1360,11 @@ module.exports = {
   fetchPublicUserById,
   findUserByEmail,
   userExists,
+  saveEmailOtp,
+  getEmailOtpRecord,
+  incrementEmailOtpAttempt,
+  markEmailOtpVerified,
+  consumeVerifiedEmailOtp,
   markUserOnline,
   markUserOffline,
   createUserRecord,

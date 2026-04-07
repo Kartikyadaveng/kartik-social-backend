@@ -2,6 +2,7 @@ require("dotenv").config();
 const express = require("express");
 const http = require("http");
 const bcrypt = require("bcryptjs");
+const nodemailer = require("nodemailer");
 const { v2: cloudinary } = require("cloudinary");
 const cors = require("cors");
 const multer = require("multer");
@@ -13,6 +14,11 @@ const {
   fetchPublicUserById,
   findUserByEmail,
   userExists,
+  saveEmailOtp,
+  getEmailOtpRecord,
+  incrementEmailOtpAttempt,
+  markEmailOtpVerified,
+  consumeVerifiedEmailOtp,
   markUserOnline,
   markUserOffline,
   createUserRecord,
@@ -86,6 +92,21 @@ const cloudinaryConfigured = Boolean(
 const geminiApiKey = getGeminiApiKey();
 const configuredGeminiModel = getGeminiModelOverride();
 const adminSecret = String(process.env.ADMIN_SECRET || "").trim();
+const smtpUser = String(process.env.SMTP_USER || process.env.GMAIL_USER || "").trim();
+const smtpPass = String(process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || "").trim();
+const smtpFrom = String(process.env.SMTP_FROM || smtpUser || "").trim();
+const mailTransport =
+  smtpUser && smtpPass
+    ? nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 587,
+      secure: false,
+      auth: {
+        user: smtpUser,
+        pass: smtpPass,
+      },
+    })
+    : null;
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",
@@ -571,6 +592,91 @@ io.on("connection", (socket) => {
   });
 });
 
+function generateSixDigitOtp() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+async function sendOtpEmail(email, otp) {
+  if (!mailTransport || !smtpFrom) {
+    const error = new Error("Email delivery is not configured on the server");
+    error.statusCode = 500;
+    throw error;
+  }
+
+  await mailTransport.sendMail({
+    from: smtpFrom,
+    to: email,
+    subject: "Your OTP Code",
+    text: `Your OTP is ${otp}. It expires in 5 minutes.`,
+  });
+}
+
+app.post("/api/auth/send-otp", async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+
+    if (!email) {
+      return res.status(400).json({ message: "Email is required" });
+    }
+
+    if (await findUserByEmail(email)) {
+      return res.status(400).json({ message: "An account with this email already exists" });
+    }
+
+    const otp = generateSixDigitOtp();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+    await saveEmailOtp(email, otp, expiresAt);
+    await sendOtpEmail(email, otp);
+
+    return res.json({ success: true, message: "OTP sent successfully" });
+  } catch (error) {
+    console.error("[auth] Send OTP failed:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Failed to send OTP",
+    });
+  }
+});
+
+app.post("/api/auth/verify-otp", async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const otp = String(req.body?.otp || "").trim();
+
+    if (!email || !otp) {
+      return res.status(400).json({ message: "Email and OTP are required" });
+    }
+
+    const record = await getEmailOtpRecord(email);
+    if (!record || record.consumed_at) {
+      return res.status(400).json({ message: "OTP is invalid or already used" });
+    }
+
+    if (record.verified_at) {
+      return res.json({ success: true, message: "Email already verified" });
+    }
+
+    if (new Date(record.expires_at).getTime() < Date.now()) {
+      return res.status(400).json({ message: "OTP has expired" });
+    }
+
+    if (Number(record.attempt_count || 0) >= 3) {
+      return res.status(400).json({ message: "OTP attempt limit reached" });
+    }
+
+    if (String(record.otp) !== otp) {
+      await incrementEmailOtpAttempt(record.id, Number(record.attempt_count || 0) + 1);
+      return res.status(400).json({ message: "Invalid OTP" });
+    }
+
+    await markEmailOtpVerified(record.id);
+    return res.json({ success: true, message: "Email verified successfully" });
+  } catch (error) {
+    console.error("[auth] Verify OTP failed:", error);
+    return res.status(500).json({ message: error?.message || "OTP verification failed" });
+  }
+});
+
 app.post("/api/auth/signup", async (req, res) => {
   try {
     const { username, email, password } = req.body;
@@ -583,6 +689,11 @@ app.post("/api/auth/signup", async (req, res) => {
 
     if (await userExists(normalizedUsername, normalizedEmail)) {
       return res.status(400).json({ message: "User already exists" });
+    }
+
+    const verifiedOtp = await consumeVerifiedEmailOtp(normalizedEmail);
+    if (!verifiedOtp) {
+      return res.status(400).json({ message: "Verify your email before signing up" });
     }
 
     const user = await createUserRecord({
@@ -598,7 +709,7 @@ app.post("/api/auth/signup", async (req, res) => {
     return res.json({ token: user._id, user });
   } catch (error) {
     console.error("[auth] Signup failed:", error);
-    return res.status(500).json({ message: "Signup failed" });
+    return res.status(500).json({ message: error?.message || "Signup failed" });
   }
 });
 
