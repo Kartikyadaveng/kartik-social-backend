@@ -49,6 +49,7 @@ const {
   getThread,
   markThreadRead,
   createMessage,
+  createSharedMessage,
   getConversations,
   getSinglePost,
   AI_BOT_ALIAS_ID,
@@ -1262,45 +1263,49 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
   console.log("USER:", req.user);
 
   try {
-    if (!req.user?._id) {
+    const senderId = req.user?.id || req.user?._id || null;
+    if (!senderId) {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    const receiverId = String(req.body?.receiverId || "").trim();
-    const postId = String(req.body?.postId || "").trim() || null;
-    const reelId = String(req.body?.reelId || "").trim() || null;
+    const { receiverId, postId, reelId } = req.body || {};
+    const normalizedReceiverId = String(receiverId || "").trim();
+    const normalizedPostId = String(postId || "").trim() || null;
+    const normalizedReelId = String(reelId || "").trim() || null;
 
-    if (!receiverId) {
+    if (!normalizedReceiverId) {
       return res.status(400).json({ error: "receiverId is required" });
     }
 
-    if ((postId && reelId) || (!postId && !reelId)) {
+    if ((normalizedPostId && normalizedReelId) || (!normalizedPostId && !normalizedReelId)) {
       return res.status(400).json({ error: "Provide either postId or reelId" });
     }
 
-    const otherUser = await fetchPublicUserById(receiverId);
+    const otherUser = await fetchPublicUserById(normalizedReceiverId);
     if (!otherUser) {
       return res.status(404).json({ error: "User not found" });
     }
 
-    const content = await getSinglePost(postId || reelId, req.user._id);
+    const content = await getSinglePost(normalizedPostId || normalizedReelId, senderId);
     if (!content) {
-      return res.status(404).json({ error: postId ? "Post not found" : "Reel not found" });
+      return res.status(404).json({ error: normalizedPostId ? "Post not found" : "Reel not found" });
     }
 
     const isVideoContent = content.media.some((item) => item?.type === "video");
-    if (postId && isVideoContent) {
+    if (normalizedPostId && isVideoContent) {
       return res.status(400).json({ error: "That item must be shared as a reel" });
     }
 
-    if (reelId && !isVideoContent) {
+    if (normalizedReelId && !isVideoContent) {
       return res.status(400).json({ error: "That item must be shared as a post" });
     }
 
-    const message = await createMessage(req.user._id, receiverId, {
-      postId,
-      reelId,
-    });
+    const message = await createSharedMessage(
+      senderId,
+      normalizedReceiverId,
+      normalizedPostId,
+      normalizedReelId
+    );
     await broadcastMessageEvent(message);
 
     return res.json({ success: true, message });

@@ -1202,6 +1202,38 @@ async function createMessage(senderId, receiverId, payload, client = pool) {
   return serializeMessage(rows[0], sharedContentMap);
 }
 
+async function createSharedMessage(senderId, receiverId, postId = null, reelId = null, client = pool) {
+  const normalizedSenderId = toDatabaseUserId(senderId);
+  const normalizedReceiverId = toDatabaseUserId(receiverId);
+  const normalizedPostId = String(postId || "").trim() || null;
+  const normalizedReelId = String(reelId || "").trim() || null;
+
+  if (!normalizedSenderId || !normalizedReceiverId) {
+    const error = new Error("Sender and receiver are required");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if ((normalizedPostId && normalizedReelId) || (!normalizedPostId && !normalizedReelId)) {
+    const error = new Error("Provide exactly one shared item");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  const id = uuidv4();
+  await client.query(
+    `
+      INSERT INTO messages (id, sender_id, receiver_id, post_id, reel_id, created_at, read)
+      VALUES ($1, $2, $3, $4, $5, NOW(), FALSE)
+    `,
+    [id, normalizedSenderId, normalizedReceiverId, normalizedPostId, normalizedReelId]
+  );
+
+  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
+  const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
+  return serializeMessage(rows[0], sharedContentMap);
+}
+
 async function getConversations(userId, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   const { rows } = await client.query(
@@ -1295,6 +1327,7 @@ module.exports = {
   getThread,
   markThreadRead,
   createMessage,
+  createSharedMessage,
   getConversations,
   getSinglePost,
   AI_BOT_ALIAS_ID,
