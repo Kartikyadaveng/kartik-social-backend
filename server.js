@@ -961,6 +961,40 @@ app.post("/api/ai/generate-image", requireAuth, async (req, res) => {
     return res.status(500).json({ message: error?.message || "Image generation failed" });
   }
 });
+app.post("/api/ai/generate-bio", requireAuth, async (req, res) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    const interests = String(req.body?.interests || "").trim();
+    const tone = String(req.body?.tone || "").trim();
+
+    if (!interests) {
+      return res.status(400).json({ message: "Interests are required" });
+    }
+
+    if (!tone) {
+      return res.status(400).json({ message: "Tone is required" });
+    }
+
+    const prompt = `Generate a short Instagram bio.
+Name: ${name || "Not provided"}
+Interests: ${interests}
+Tone: ${tone}
+
+Rules:
+- Max 2 lines
+- Use emojis
+- Make it catchy and modern
+- Return only the bio text`;
+
+    const result = await generateGeminiReply(prompt);
+    return res.json({ bio: result.reply });
+  } catch (error) {
+    console.error("[ai-bio] Generation failed:", error);
+    return res.status(error?.statusCode || 500).json({
+      message: error?.message || "Bio generation failed",
+    });
+  }
+});
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
 app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id, req.user._id)));
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
