@@ -50,6 +50,7 @@ const {
   markThreadRead,
   createMessage,
   getConversations,
+  getSinglePost,
   AI_BOT_ALIAS_ID,
 } = require("./db");
 const {
@@ -1255,6 +1256,45 @@ app.post("/api/messages/:userId", requireAuth, async (req, res) => {
     await handleAiChatReply(req.user._id, text);
   }
   res.json(message);
+});
+app.post("/api/messages/share", requireAuth, async (req, res) => {
+  const receiverId = String(req.body?.receiverId || "").trim();
+  const postId = String(req.body?.postId || "").trim() || null;
+  const reelId = String(req.body?.reelId || "").trim() || null;
+
+  if (!receiverId) {
+    return res.status(400).json({ message: "Receiver is required" });
+  }
+
+  if ((postId && reelId) || (!postId && !reelId)) {
+    return res.status(400).json({ message: "Choose one post or reel to share" });
+  }
+
+  const otherUser = await fetchPublicUserById(receiverId);
+  if (!otherUser) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  const content = await getSinglePost(postId || reelId, req.user._id);
+  if (!content) {
+    return res.status(404).json({ message: postId ? "Post not found" : "Reel not found" });
+  }
+
+  const isVideoContent = content.media.some((item) => item?.type === "video");
+  if (postId && isVideoContent) {
+    return res.status(400).json({ message: "That item must be shared as a reel" });
+  }
+
+  if (reelId && !isVideoContent) {
+    return res.status(400).json({ message: "That item must be shared as a post" });
+  }
+
+  const message = await createMessage(req.user._id, receiverId, {
+    postId,
+    reelId,
+  });
+  await broadcastMessageEvent(message);
+  return res.json(message);
 });
 
 async function bootstrapDatabase() {

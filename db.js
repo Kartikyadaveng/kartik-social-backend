@@ -96,6 +96,19 @@ function rowToUser(row) {
   };
 }
 
+function buildSharedContentPreview(row, author) {
+  if (!row || !author) return null;
+
+  return {
+    _id: row.id,
+    author,
+    caption: row.caption || "",
+    media: row.media || [],
+    createdAt: row.created_at,
+    kind: row.is_video ? "reel" : "post",
+  };
+}
+
 function rowToPrivateUser(row) {
   if (!row) return null;
   return { ...rowToUser(row), password: row.password };
@@ -571,6 +584,53 @@ async function hydratePosts(rows, client = pool, viewerId = null) {
 async function fetchPosts(sql, params = [], client = pool, viewerId = null) {
   const { rows } = await client.query(sql, params);
   return hydratePosts(rows, client, viewerId);
+}
+
+async function fetchSharedContentPreviewMap(rows, client = pool) {
+  const contentIds = Array.from(
+    new Set(
+      rows
+        .flatMap((row) => [row.post_id, row.reel_id])
+        .filter(Boolean)
+    )
+  );
+
+  if (contentIds.length === 0) {
+    return new Map();
+  }
+
+  const { rows: contentRows } = await client.query(
+    `
+      SELECT
+        p.id,
+        p.author_id,
+        p.caption,
+        p.created_at,
+        COALESCE(
+          (
+            SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC)
+            FROM post_media pm
+            WHERE pm.post_id = p.id
+          ),
+          '[]'::json
+        ) AS media,
+        EXISTS (
+          SELECT 1
+          FROM post_media pm2
+          WHERE pm2.post_id = p.id AND pm2.type = 'video'
+        ) AS is_video
+      FROM posts p
+      WHERE p.id = ANY($1::uuid[])
+    `,
+    [contentIds]
+  );
+
+  const authors = await fetchUsersByIds(contentRows.map((row) => row.author_id), client);
+  const authorMap = new Map(contentRows.map((row, index) => [row.author_id, authors[index]]));
+
+  return new Map(
+    contentRows.map((row) => [row.id, buildSharedContentPreview(row, authorMap.get(row.author_id))])
+  );
 }
 
 async function getSinglePost(postId, viewerId = null, client = pool) {
@@ -1057,12 +1117,19 @@ async function addComment(postId, userId, text, client = pool) {
   return getSinglePost(postId, userId, client);
 }
 
-function serializeMessage(row) {
+function serializeMessage(row, sharedContentMap = new Map()) {
+  const sharedPost = row.post_id ? sharedContentMap.get(row.post_id) || null : null;
+  const sharedReel = row.reel_id ? sharedContentMap.get(row.reel_id) || null : null;
+
   return {
     _id: row.id,
     sender: rowToUser({ id: row.sender_id, username: row.sender_username, display_name: row.sender_display_name, email: row.sender_email, avatar: row.sender_avatar, bio: row.sender_bio, followers: row.sender_followers, following: row.sender_following, is_online: row.sender_is_online, last_seen: row.sender_last_seen, created_at: row.sender_created_at }),
     receiver: rowToUser({ id: row.receiver_id, username: row.receiver_username, display_name: row.receiver_display_name, email: row.receiver_email, avatar: row.receiver_avatar, bio: row.receiver_bio, followers: row.receiver_followers, following: row.receiver_following, is_online: row.receiver_is_online, last_seen: row.receiver_last_seen, created_at: row.receiver_created_at }),
-    text: row.text,
+    text: row.text || "",
+    postId: row.post_id || null,
+    reelId: row.reel_id || null,
+    sharedPost,
+    sharedReel,
     createdAt: row.created_at,
     read: row.read,
   };
@@ -1070,7 +1137,7 @@ function serializeMessage(row) {
 
 const MESSAGE_SELECT = `
   SELECT
-    m.id, m.sender_id, m.receiver_id, m.text, m.created_at, m.read,
+    m.id, m.sender_id, m.receiver_id, m.text, m.post_id, m.reel_id, m.created_at, m.read,
     su.username AS sender_username, su.display_name AS sender_display_name, su.email AS sender_email, su.avatar AS sender_avatar, su.bio AS sender_bio, su.is_online AS sender_is_online, su.last_seen AS sender_last_seen, su.created_at AS sender_created_at,
     COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = su.id), '{}') AS sender_followers,
     COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = su.id), '{}') AS sender_following,
@@ -1087,7 +1154,8 @@ async function getThread(userId, otherUserId, client = pool) {
   const normalizedOtherUserId = toDatabaseUserId(otherUserId);
   await client.query(`UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`, [normalizedOtherUserId, normalizedUserId]);
   const { rows } = await client.query(`${MESSAGE_SELECT} WHERE (m.sender_id = $1 AND m.receiver_id = $2) OR (m.sender_id = $2 AND m.receiver_id = $1) ORDER BY m.created_at ASC`, [normalizedUserId, normalizedOtherUserId]);
-  return rows.map(serializeMessage);
+  const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
+  return rows.map((row) => serializeMessage(row, sharedContentMap));
 }
 
 async function markThreadRead(userId, otherUserId, client = pool) {
@@ -1101,13 +1169,37 @@ async function markThreadRead(userId, otherUserId, client = pool) {
   return result.rowCount;
 }
 
-async function createMessage(senderId, receiverId, text, client = pool) {
+async function createMessage(senderId, receiverId, payload, client = pool) {
   const normalizedSenderId = toDatabaseUserId(senderId);
   const normalizedReceiverId = toDatabaseUserId(receiverId);
+  const messageInput = typeof payload === "string" ? { text: payload } : (payload || {});
+  const text = typeof messageInput.text === "string" ? messageInput.text.trim() : "";
+  const postId = String(messageInput.postId || "").trim() || null;
+  const reelId = String(messageInput.reelId || "").trim() || null;
+
+  if (!text && !postId && !reelId) {
+    const error = new Error("Message content is required");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (postId && reelId) {
+    const error = new Error("Only one shared item can be attached to a message");
+    error.statusCode = 400;
+    throw error;
+  }
+
   const id = uuidv4();
-  await client.query(`INSERT INTO messages (id, sender_id, receiver_id, text, created_at, read) VALUES ($1, $2, $3, $4, NOW(), FALSE)`, [id, normalizedSenderId, normalizedReceiverId, text]);
+  await client.query(
+    `
+      INSERT INTO messages (id, sender_id, receiver_id, text, post_id, reel_id, created_at, read)
+      VALUES ($1, $2, $3, $4, $5, $6, NOW(), FALSE)
+    `,
+    [id, normalizedSenderId, normalizedReceiverId, text || null, postId, reelId]
+  );
   const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
-  return serializeMessage(rows[0]);
+  const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
+  return serializeMessage(rows[0], sharedContentMap);
 }
 
 async function getConversations(userId, client = pool) {
@@ -1136,12 +1228,17 @@ async function getConversations(userId, client = pool) {
     [normalizedUserId]
   );
 
-  const conversations = await Promise.all(rows.map(async (row) => ({
-    _id: row.participant_id,
-    participant: await fetchPublicUserById(row.participant_id, client),
-    lastMessage: serializeMessage((await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [row.message_id])).rows[0]),
-    unreadCount: row.unread_count,
-  })));
+  const conversations = await Promise.all(rows.map(async (row) => {
+    const messageRows = (await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [row.message_id])).rows;
+    const sharedContentMap = await fetchSharedContentPreviewMap(messageRows, client);
+
+    return {
+      _id: row.participant_id,
+      participant: await fetchPublicUserById(row.participant_id, client),
+      lastMessage: messageRows[0] ? serializeMessage(messageRows[0], sharedContentMap) : null,
+      unreadCount: row.unread_count,
+    };
+  }));
 
   if (!conversations.some((conversation) => conversation.participant?._id === AI_BOT_ALIAS_ID)) {
     conversations.unshift({
@@ -1199,6 +1296,7 @@ module.exports = {
   markThreadRead,
   createMessage,
   getConversations,
+  getSinglePost,
   AI_BOT_ALIAS_ID,
   AI_BOT_DB_ID,
   AI_BOT_NAME,
