@@ -1258,43 +1258,56 @@ app.post("/api/messages/:userId", requireAuth, async (req, res) => {
   res.json(message);
 });
 app.post("/api/messages/share", requireAuth, async (req, res) => {
-  const receiverId = String(req.body?.receiverId || "").trim();
-  const postId = String(req.body?.postId || "").trim() || null;
-  const reelId = String(req.body?.reelId || "").trim() || null;
+  console.log("BODY:", req.body);
+  console.log("USER:", req.user);
 
-  if (!receiverId) {
-    return res.status(400).json({ message: "Receiver is required" });
+  try {
+    if (!req.user?._id) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    const receiverId = String(req.body?.receiverId || "").trim();
+    const postId = String(req.body?.postId || "").trim() || null;
+    const reelId = String(req.body?.reelId || "").trim() || null;
+
+    if (!receiverId) {
+      return res.status(400).json({ error: "receiverId is required" });
+    }
+
+    if ((postId && reelId) || (!postId && !reelId)) {
+      return res.status(400).json({ error: "Provide either postId or reelId" });
+    }
+
+    const otherUser = await fetchPublicUserById(receiverId);
+    if (!otherUser) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    const content = await getSinglePost(postId || reelId, req.user._id);
+    if (!content) {
+      return res.status(404).json({ error: postId ? "Post not found" : "Reel not found" });
+    }
+
+    const isVideoContent = content.media.some((item) => item?.type === "video");
+    if (postId && isVideoContent) {
+      return res.status(400).json({ error: "That item must be shared as a reel" });
+    }
+
+    if (reelId && !isVideoContent) {
+      return res.status(400).json({ error: "That item must be shared as a post" });
+    }
+
+    const message = await createMessage(req.user._id, receiverId, {
+      postId,
+      reelId,
+    });
+    await broadcastMessageEvent(message);
+
+    return res.json({ success: true, message });
+  } catch (err) {
+    console.error("Share error:", err);
+    return res.status(err?.statusCode || 500).json({ error: err?.message || "Share failed" });
   }
-
-  if ((postId && reelId) || (!postId && !reelId)) {
-    return res.status(400).json({ message: "Choose one post or reel to share" });
-  }
-
-  const otherUser = await fetchPublicUserById(receiverId);
-  if (!otherUser) {
-    return res.status(404).json({ message: "User not found" });
-  }
-
-  const content = await getSinglePost(postId || reelId, req.user._id);
-  if (!content) {
-    return res.status(404).json({ message: postId ? "Post not found" : "Reel not found" });
-  }
-
-  const isVideoContent = content.media.some((item) => item?.type === "video");
-  if (postId && isVideoContent) {
-    return res.status(400).json({ message: "That item must be shared as a reel" });
-  }
-
-  if (reelId && !isVideoContent) {
-    return res.status(400).json({ message: "That item must be shared as a post" });
-  }
-
-  const message = await createMessage(req.user._id, receiverId, {
-    postId,
-    reelId,
-  });
-  await broadcastMessageEvent(message);
-  return res.json(message);
 });
 
 async function bootstrapDatabase() {
