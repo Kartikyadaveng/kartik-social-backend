@@ -944,6 +944,23 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
     });
   }
 });
+app.post("/api/ai/generate-image", requireAuth, async (req, res) => {
+  try {
+    const prompt = String(req.body?.prompt || "").trim();
+
+    if (!prompt) {
+      return res.status(400).json({ message: "Image prompt is required" });
+    }
+
+    const encodedPrompt = encodeURIComponent(prompt);
+    const imageUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=1024&height=1024&nologo=true&enhance=true`;
+
+    return res.json({ imageUrl });
+  } catch (error) {
+    console.error("[ai-image] Generation failed:", error);
+    return res.status(500).json({ message: error?.message || "Image generation failed" });
+  }
+});
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
 app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id, req.user._id)));
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
