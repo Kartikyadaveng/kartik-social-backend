@@ -1220,16 +1220,16 @@ async function createSharedMessage(senderId, receiverId, postId = null, reelId =
     throw error;
   }
 
-  const id = uuidv4();
-  await client.query(
+  const inserted = await client.query(
     `
-      INSERT INTO messages (id, sender_id, receiver_id, post_id, reel_id, created_at, read)
-      VALUES ($1, $2, $3, $4, $5, NOW(), FALSE)
+      INSERT INTO messages (sender_id, receiver_id, post_id, reel_id)
+      VALUES ($1, $2, $3, $4)
+      RETURNING id
     `,
-    [id, normalizedSenderId, normalizedReceiverId, normalizedPostId, normalizedReelId]
+    [normalizedSenderId, normalizedReceiverId, normalizedPostId, normalizedReelId]
   );
 
-  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
+  const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [inserted.rows[0].id]);
   const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
   return serializeMessage(rows[0], sharedContentMap);
 }

@@ -252,7 +252,10 @@ async function requireAuth(req, res, next) {
       return res.status(401).json({ message: "Unauthorized" });
     }
 
-    req.user = user;
+    req.user = {
+      ...user,
+      id: user._id || user.id,
+    };
     return next();
   } catch (error) {
     console.error("[auth] Failed to authenticate request:", error);
@@ -1263,8 +1266,7 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
   console.log("USER:", req.user);
 
   try {
-    const senderId = req.user?.id || req.user?._id || null;
-    if (!senderId) {
+    if (!req.user || !req.user.id) {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
@@ -1286,7 +1288,7 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "User not found" });
     }
 
-    const content = await getSinglePost(normalizedPostId || normalizedReelId, senderId);
+    const content = await getSinglePost(normalizedPostId || normalizedReelId, req.user.id);
     if (!content) {
       return res.status(404).json({ error: normalizedPostId ? "Post not found" : "Reel not found" });
     }
@@ -1301,17 +1303,17 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
     }
 
     const message = await createSharedMessage(
-      senderId,
+      req.user.id,
       normalizedReceiverId,
       normalizedPostId,
       normalizedReelId
     );
     await broadcastMessageEvent(message);
 
-    return res.json({ success: true, message });
+    return res.json({ success: true });
   } catch (err) {
-    console.error("Share error:", err);
-    return res.status(err?.statusCode || 500).json({ error: err?.message || "Share failed" });
+    console.error(" SHARE ERROR:", err);
+    return res.status(500).json({ error: err.message });
   }
 });
 
