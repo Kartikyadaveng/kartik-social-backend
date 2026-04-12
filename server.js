@@ -1412,8 +1412,20 @@ app.get('/api/stories/:userId', requireAuth, async (req, res) => {
 
 app.post('/api/stories', requireAuth, upload.single('media'), async (req, res) => {
   try {
+    const mediaUrlFromBody = String(req.body?.media_url || "").trim();
+
+    if (!req.user || !req.user.id) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    if (mediaUrlFromBody) {
+      const inferredMediaType = inferCloudinaryResourceTypeFromUrl(mediaUrlFromBody);
+      const story = await createStory(req.user.id, mediaUrlFromBody, inferredMediaType);
+      return res.json({ success: true, story });
+    }
+
     if (!req.file) {
-      return res.status(400).json({ error: 'Media file is required' });
+      return res.status(400).json({ error: 'media_url required' });
     }
 
     if (!cloudinaryConfigured) {
@@ -1430,11 +1442,11 @@ app.post('/api/stories', requireAuth, upload.single('media'), async (req, res) =
       resource_type: isVideo ? "video" : "image",
     });
 
-    const story = await createStory(req.user._id, uploadedAsset.secure_url, mediaType);
-    res.json(story);
+    const story = await createStory(req.user.id, uploadedAsset.secure_url, mediaType);
+    res.json({ success: true, story });
   } catch (err) {
-    console.error('[stories] Error creating story:', err);
-    res.status(500).json({ error: 'Failed to create story' });
+    console.error(" STORY ERROR:", err);
+    res.status(500).json({ error: err.message });
   }
 });
 
