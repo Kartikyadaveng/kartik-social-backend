@@ -297,6 +297,22 @@ async function getStories(userId, client = pool) {
   return fetchUsersByIds(rows.map((row) => row.id), client);
 }
 
+function rowToNotification(row, sender = null) {
+  if (!row) return null;
+
+  return {
+    id: String(row.id),
+    userId: row.user_id,
+    senderId: row.sender_id,
+    sender: sender || null,
+    type: row.type,
+    postId: row.post_id || null,
+    reelId: row.reel_id || null,
+    createdAt: row.created_at,
+    isRead: Boolean(row.is_read),
+  };
+}
+
 function rowToStory(row) {
   if (!row) return null;
 
@@ -500,12 +516,22 @@ async function searchUsers(queryText, client = pool) {
 
 async function toggleFollow(userId, targetId, client = pool) {
   const existing = await client.query(`SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2`, [userId, targetId]);
+  let isFollowing = false;
   if (existing.rowCount > 0) {
     await client.query(`DELETE FROM follows WHERE follower_id = $1 AND following_id = $2`, [userId, targetId]);
   } else {
     await client.query(`INSERT INTO follows (follower_id, following_id) VALUES ($1, $2)`, [userId, targetId]);
+    isFollowing = true;
+    await createNotification({
+      userId: targetId,
+      senderId: userId,
+      type: "follow",
+    }, client);
   }
-  return fetchPublicUserById(targetId, client);
+  return {
+    profile: await fetchPublicUserById(targetId, client),
+    isFollowing,
+  };
 }
 async function fetchCommentsForPost(postId, client = pool) {
   const { rows } = await client.query(
@@ -837,6 +863,68 @@ async function getSinglePost(postId, viewerId = null, client = pool) {
     viewerId
   );
   return posts[0] || null;
+}
+
+async function createNotification({
+  userId,
+  senderId,
+  type,
+  postId = null,
+  reelId = null,
+}, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedSenderId = toDatabaseUserId(senderId);
+
+  if (!normalizedUserId || !normalizedSenderId || normalizedUserId === normalizedSenderId) {
+    return null;
+  }
+
+  const { rows } = await client.query(
+    `
+      INSERT INTO notifications (user_id, sender_id, type, post_id, reel_id, created_at, is_read)
+      VALUES ($1, $2, $3, $4, $5, NOW(), FALSE)
+      RETURNING id, user_id, sender_id, type, post_id, reel_id, created_at, is_read
+    `,
+    [normalizedUserId, normalizedSenderId, type, postId, reelId]
+  );
+
+  return rowToNotification(rows[0], await fetchPublicUserById(normalizedSenderId, client));
+}
+
+async function getNotifications(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT id, user_id, sender_id, type, post_id, reel_id, created_at, is_read
+      FROM notifications
+      WHERE user_id = $1
+      ORDER BY created_at DESC, id DESC
+    `,
+    [normalizedUserId]
+  );
+
+  const senders = await fetchUsersByIds(rows.map((row) => row.sender_id), client);
+  return rows.map((row, index) => rowToNotification(row, senders[index]));
+}
+
+async function markNotificationRead(notificationId, userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      UPDATE notifications
+      SET is_read = TRUE
+      WHERE id = $1
+        AND user_id = $2
+      RETURNING id, user_id, sender_id, type, post_id, reel_id, created_at, is_read
+    `,
+    [notificationId, normalizedUserId]
+  );
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return rowToNotification(rows[0], await fetchPublicUserById(rows[0].sender_id, client));
 }
 
 async function getFeedPosts(userId, offset, limit, client = pool) {
@@ -1274,6 +1362,7 @@ async function toggleLike(postId, userId, client = pool) {
     `,
     [normalizedUserId, target.contentId]
   );
+  let shouldCreateNotification = false;
 
   if (existing.rowCount > 0 && existing.rows[0].type === "like") {
     await client.query(`DELETE FROM reactions WHERE id = $1`, [existing.rows[0].id]);
@@ -1281,6 +1370,7 @@ async function toggleLike(postId, userId, client = pool) {
   } else if (existing.rowCount > 0) {
     await client.query(`UPDATE reactions SET type = 'like', created_at = NOW() WHERE id = $1`, [existing.rows[0].id]);
     await syncLegacyLikeRow(target, normalizedUserId, "like", client);
+    shouldCreateNotification = true;
   } else {
     await client.query(
       `
@@ -1290,6 +1380,21 @@ async function toggleLike(postId, userId, client = pool) {
       [normalizedUserId, target.contentId]
     );
     await syncLegacyLikeRow(target, normalizedUserId, "like", client);
+    shouldCreateNotification = true;
+  }
+
+  if (shouldCreateNotification) {
+    const ownerResult = await client.query(`SELECT author_id FROM posts WHERE id = $1`, [target.contentId]);
+    const ownerId = ownerResult.rows[0]?.author_id;
+    if (ownerId) {
+      await createNotification({
+        userId: ownerId,
+        senderId: normalizedUserId,
+        type: "like",
+        postId: target.kind === "post" ? target.contentId : null,
+        reelId: target.kind === "reel" ? target.contentId : null,
+      }, client);
+    }
   }
 
   return getSinglePost(postId, normalizedUserId, client);
@@ -1298,7 +1403,18 @@ async function toggleLike(postId, userId, client = pool) {
 async function addComment(postId, userId, text, client = pool) {
   const existing = await client.query(`SELECT 1 FROM posts WHERE id = $1`, [postId]);
   if (existing.rowCount === 0) return null;
+  const target = await resolveReactionTarget({ postId }, client);
+  const ownerResult = await client.query(`SELECT author_id FROM posts WHERE id = $1`, [postId]);
   await client.query(`INSERT INTO comments (id, post_id, author_id, text, created_at) VALUES ($1, $2, $3, $4, NOW())`, [uuidv4(), postId, userId, text]);
+  if (ownerResult.rows[0]?.author_id) {
+    await createNotification({
+      userId: ownerResult.rows[0].author_id,
+      senderId: userId,
+      type: "comment",
+      postId: target.kind === "post" ? postId : null,
+      reelId: target.kind === "reel" ? postId : null,
+    }, client);
+  }
   return getSinglePost(postId, userId, client);
 }
 
@@ -1510,6 +1626,9 @@ module.exports = {
   createSound,
   setUserVerified,
   createPost,
+  createNotification,
+  getNotifications,
+  markNotificationRead,
   deletePost,
   getPostDeletionDetails,
   toggleLike,

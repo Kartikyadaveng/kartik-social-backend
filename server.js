@@ -29,6 +29,9 @@ const {
   deleteStory,
   addStoryView,
   getStoryViewers,
+  createNotification,
+  getNotifications,
+  markNotificationRead,
   getOnlineUsers,
   searchUsers,
   toggleFollow,
@@ -768,7 +771,8 @@ app.post("/api/users/:id/follow", requireAuth, async (req, res) => {
   if (req.params.id === req.user._id) return res.status(400).json({ message: "You cannot follow yourself" });
   const target = await fetchPublicUserById(req.params.id);
   if (!target) return res.status(404).json({ message: "User not found" });
-  res.json(await toggleFollow(req.user._id, req.params.id));
+  const result = await toggleFollow(req.user._id, req.params.id);
+  res.json(result.profile);
 });
 
 app.get("/api/posts/feed", requireAuth, async (req, res) => {
@@ -1287,6 +1291,62 @@ app.post("/api/posts/:id/comment", requireAuth, async (req, res) => {
   const post = await addComment(req.params.id, req.user._id, text);
   if (!post) return res.status(404).json({ message: "Post not found" });
   res.json(post);
+});
+
+app.get("/api/notifications", requireAuth, async (req, res) => {
+  try {
+    res.json(await getNotifications(req.user._id));
+  } catch (error) {
+    console.error("[notifications] Read failed:", error);
+    res.status(500).json({ message: "Couldn't load notifications" });
+  }
+});
+
+app.post("/api/notifications", requireAuth, async (req, res) => {
+  try {
+    const userId = String(req.body?.userId || "").trim();
+    const senderId = String(req.body?.senderId || req.user._id).trim();
+    const type = String(req.body?.type || "").trim();
+    const postId = String(req.body?.postId || "").trim() || null;
+    const reelId = String(req.body?.reelId || "").trim() || null;
+
+    if (!userId || !type) {
+      return res.status(400).json({ message: "userId and type are required" });
+    }
+
+    res.json(await createNotification({
+      userId,
+      senderId,
+      type,
+      postId,
+      reelId,
+    }));
+  } catch (error) {
+    console.error("[notifications] Create failed:", error);
+    res.status(error?.statusCode || 500).json({
+      message: error?.message || "Couldn't create notification",
+    });
+  }
+});
+
+app.get("/api/posts/:id", requireAuth, async (req, res) => {
+  const post = await getSinglePost(req.params.id, req.user._id);
+  if (!post) return res.status(404).json({ message: "Post not found" });
+  res.json(post);
+});
+
+app.patch("/api/notifications/:id/read", requireAuth, async (req, res) => {
+  try {
+    const notification = await markNotificationRead(req.params.id, req.user._id);
+    if (!notification) {
+      return res.status(404).json({ message: "Notification not found" });
+    }
+
+    res.json(notification);
+  } catch (error) {
+    console.error("[notifications] Read update failed:", error);
+    res.status(500).json({ message: "Couldn't update notification" });
+  }
 });
 
 app.get("/api/messages/conversations", requireAuth, async (req, res) => res.json(await getConversations(req.user._id)));
