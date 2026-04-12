@@ -22,6 +22,13 @@ const {
   deleteUserAccount,
   getUserProfileSummary,
   getStories,
+  cleanupExpiredStories,
+  getActiveStories,
+  getUserStories,
+  createStory,
+  deleteStory,
+  addStoryView,
+  getStoryViewers,
   getOnlineUsers,
   searchUsers,
   toggleFollow,
@@ -176,6 +183,8 @@ app.use("/api", requireReady);
 const messageStreams = new Map();
 const userSockets = new Map();
 const socketUsers = new Map();
+const STORY_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+let storyCleanupTimer = null;
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -411,6 +420,17 @@ async function broadcastMessageEvent(message) {
       await broadcastConversationUpdate(userId);
     })
   );
+}
+
+async function runStoryCleanup() {
+  try {
+    const removed = await cleanupExpiredStories();
+    if (removed > 0) {
+      console.log(`[stories] Cleaned up ${removed} expired stories`);
+    }
+  } catch (error) {
+    console.error("[stories] Cleanup failed:", error);
+  }
 }
 
 function emitChatTyping(toUserId, fromUserId, isTyping) {
@@ -1368,6 +1388,89 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
   }
 });
 
+
+// Stories routes
+app.get('/api/stories', requireAuth, async (req, res) => {
+  try {
+    const stories = await getActiveStories(req.user._id);
+    res.json(stories);
+  } catch (err) {
+    console.error('[stories] Error fetching active stories:', err);
+    res.status(500).json({ error: 'Failed to fetch stories' });
+  }
+});
+
+app.get('/api/stories/:userId', requireAuth, async (req, res) => {
+  try {
+    const userStories = await getUserStories(req.params.userId, req.user._id);
+    res.json(userStories || { user: null, stories: [], hasUnseen: false });
+  } catch (err) {
+    console.error('[stories] Error fetching user stories:', err);
+    res.status(500).json({ error: 'Failed to fetch user stories' });
+  }
+});
+
+app.post('/api/stories', requireAuth, upload.single('media'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Media file is required' });
+    }
+
+    if (!cloudinaryConfigured) {
+      return res.status(500).json({
+        error: "Cloudinary configuration is missing on the server",
+      });
+    }
+
+    const isVideo = req.file.mimetype.startsWith('video/');
+    const mediaType = isVideo ? 'video' : 'image';
+
+    const uploadedAsset = await uploadFileToCloudinary(req.file, {
+      folder: "spark-app/stories",
+      resource_type: isVideo ? "video" : "image",
+    });
+
+    const story = await createStory(req.user._id, uploadedAsset.secure_url, mediaType);
+    res.json(story);
+  } catch (err) {
+    console.error('[stories] Error creating story:', err);
+    res.status(500).json({ error: 'Failed to create story' });
+  }
+});
+
+app.delete('/api/stories/:id', requireAuth, async (req, res) => {
+  try {
+    const deleted = await deleteStory(req.params.id, req.user._id);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Story not found or not owned by you' });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[stories] Error deleting story:', err);
+    res.status(500).json({ error: 'Failed to delete story' });
+  }
+});
+
+app.post('/api/stories/:id/view', requireAuth, async (req, res) => {
+  try {
+    await addStoryView(req.params.id, req.user._id);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[stories] Error marking story as viewed:', err);
+    res.status(500).json({ error: 'Failed to mark story as viewed' });
+  }
+});
+
+app.get('/api/stories/:id/viewers', requireAuth, async (req, res) => {
+  try {
+    const viewers = await getStoryViewers(req.params.id, req.user._id);
+    res.json(viewers);
+  } catch (err) {
+    console.error('[stories] Error fetching story viewers:', err);
+    res.status(err?.statusCode || 500).json({ error: err?.message || 'Failed to fetch viewers' });
+  }
+});
+
 async function bootstrapDatabase() {
   state.booting = true;
   state.ready = false;
@@ -1382,6 +1485,13 @@ async function bootstrapDatabase() {
       state.ready = true;
       state.booting = false;
       state.lastError = null;
+      await runStoryCleanup();
+      if (storyCleanupTimer) {
+        clearInterval(storyCleanupTimer);
+      }
+      storyCleanupTimer = setInterval(() => {
+        runStoryCleanup().catch(() => undefined);
+      }, STORY_CLEANUP_INTERVAL_MS);
       console.log("[startup] Database connection established and migrations completed");
       return;
     } catch (error) {

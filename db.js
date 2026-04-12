@@ -281,8 +281,193 @@ async function deleteUserAccount(userId, client = pool) {
 }
 
 async function getStories(userId, client = pool) {
-  const { rows } = await client.query(`SELECT id FROM users WHERE id <> $1 ORDER BY created_at DESC LIMIT 8`, [userId]);
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT s.user_id AS id
+      FROM stories s
+      WHERE s.expires_at > NOW()
+        AND s.user_id <> $1
+      GROUP BY s.user_id
+      ORDER BY MAX(s.created_at) DESC
+      LIMIT 8
+    `,
+    [normalizedUserId]
+  );
   return fetchUsersByIds(rows.map((row) => row.id), client);
+}
+
+function rowToStory(row) {
+  if (!row) return null;
+
+  return {
+    _id: row.id,
+    userId: row.user_id,
+    mediaUrl: row.media_url,
+    mediaType: row.media_type,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    hasViewed: row.has_viewed === null || row.has_viewed === undefined
+      ? undefined
+      : Boolean(row.has_viewed),
+  };
+}
+
+async function cleanupExpiredStories(client = pool) {
+  const { rowCount } = await client.query(`DELETE FROM stories WHERE expires_at <= NOW()`);
+  return rowCount || 0;
+}
+
+async function getUserStories(userId, viewerId = null, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
+  const user = await fetchPublicUserById(normalizedUserId, client);
+
+  if (!user) {
+    return null;
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT
+        s.id,
+        s.user_id,
+        s.media_url,
+        s.media_type,
+        s.created_at,
+        s.expires_at,
+        CASE
+          WHEN $2::uuid IS NULL THEN NULL
+          ELSE EXISTS (
+            SELECT 1
+            FROM story_views sv
+            WHERE sv.story_id = s.id
+              AND sv.viewer_id = $2
+          )
+        END AS has_viewed
+      FROM stories s
+      WHERE s.user_id = $1
+        AND s.expires_at > NOW()
+      ORDER BY s.created_at ASC
+    `,
+    [normalizedUserId, normalizedViewerId]
+  );
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  const stories = rows.map(rowToStory);
+  const hasUnseen = stories.some((story) => !story.hasViewed);
+
+  return {
+    user,
+    stories,
+    hasUnseen,
+  };
+}
+
+async function getActiveStories(viewerId, client = pool) {
+  const normalizedViewerId = toDatabaseUserId(viewerId);
+
+  const { rows } = await client.query(
+    `
+      SELECT s.user_id
+      FROM stories s
+      WHERE s.expires_at > NOW()
+      GROUP BY s.user_id
+      ORDER BY
+        CASE WHEN s.user_id = $1 THEN 0 ELSE 1 END,
+        MAX(s.created_at) DESC
+    `,
+    [normalizedViewerId]
+  );
+
+  const groups = await Promise.all(
+    rows.map((row) => getUserStories(row.user_id, normalizedViewerId, client))
+  );
+
+  return groups.filter(Boolean);
+}
+
+async function createStory(userId, mediaUrl, mediaType, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      INSERT INTO stories (user_id, media_url, media_type, created_at, expires_at)
+      VALUES ($1, $2, $3, NOW(), NOW() + INTERVAL '24 hours')
+      RETURNING id, user_id, media_url, media_type, created_at, expires_at
+    `,
+    [normalizedUserId, mediaUrl, mediaType]
+  );
+
+  return rowToStory(rows[0]);
+}
+
+async function deleteStory(storyId, userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rowCount } = await client.query(
+    `
+      DELETE FROM stories
+      WHERE id = $1
+        AND user_id = $2
+    `,
+    [storyId, normalizedUserId]
+  );
+
+  return rowCount > 0;
+}
+
+async function addStoryView(storyId, viewerId, client = pool) {
+  const normalizedViewerId = toDatabaseUserId(viewerId);
+  await client.query(
+    `
+      INSERT INTO story_views (story_id, viewer_id, viewed_at)
+      SELECT s.id, $2, NOW()
+      FROM stories s
+      WHERE s.id = $1
+        AND s.expires_at > NOW()
+      ON CONFLICT (story_id, viewer_id)
+      DO UPDATE SET viewed_at = EXCLUDED.viewed_at
+    `,
+    [storyId, normalizedViewerId]
+  );
+}
+
+async function getStoryViewers(storyId, requesterId = null, client = pool) {
+  const normalizedRequesterId = requesterId ? toDatabaseUserId(requesterId) : null;
+  if (normalizedRequesterId) {
+    const ownStory = await client.query(`SELECT 1 FROM stories WHERE id = $1 AND user_id = $2`, [storyId, normalizedRequesterId]);
+    if (ownStory.rowCount === 0) {
+      const error = new Error("Not authorized to view story viewers");
+      error.statusCode = 403;
+      throw error;
+    }
+  }
+
+  const { rows } = await client.query(
+    `
+      SELECT
+        u.id,
+        u.username,
+        u.display_name,
+        u.avatar,
+        sv.viewed_at
+      FROM story_views sv
+      JOIN users u ON u.id = sv.viewer_id
+      WHERE sv.story_id = $1
+      ORDER BY sv.viewed_at DESC
+    `,
+    [storyId]
+  );
+
+  return rows.map((row) => ({
+    _id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    avatar: row.avatar || "",
+    viewedAt: row.viewed_at,
+  }));
 }
 
 async function getOnlineUsers(userId, client = pool) {
@@ -1300,6 +1485,14 @@ module.exports = {
   deleteUserAccount,
   getUserProfileSummary,
   getStories,
+  cleanupExpiredStories,
+  getActiveStories,
+  getUserStories,
+  createStory,
+  deleteStory,
+  addStoryView,
+  getStoryViewers,
+  rowToStory,
   getOnlineUsers,
   searchUsers,
   toggleFollow,
