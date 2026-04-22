@@ -34,6 +34,13 @@ const {
   markNotificationRead,
   getOnlineUsers,
   searchUsers,
+  isBlockedBetween,
+  blockUser,
+  unblockUser,
+  restrictUser,
+  unrestrictUser,
+  isRestrictedBy,
+  canViewPrivateProfile,
   toggleFollow,
   getFeedPosts,
   getExplorePosts,
@@ -88,9 +95,10 @@ const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
+const cloudinaryApiKey = String(process.env.CLOUDINARY_KEY || process.env.CLOUDINARY_API_KEY || "").trim();
 const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_CLOUD_NAME &&
-  process.env.CLOUDINARY_API_KEY &&
+  cloudinaryApiKey &&
   process.env.CLOUDINARY_API_SECRET
 );
 const geminiApiKey = getGeminiApiKey();
@@ -98,14 +106,14 @@ const configuredGeminiModel = getGeminiModelOverride();
 const adminSecret = String(process.env.ADMIN_SECRET || "").trim();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
-  "CLOUDINARY_API_KEY",
+  cloudinaryApiKey ? null : "CLOUDINARY_KEY",
   "CLOUDINARY_API_SECRET",
-].filter((key) => !process.env[key]);
+].filter(Boolean);
 
 if (cloudinaryConfigured) {
   cloudinary.config({
     cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
+    api_key: cloudinaryApiKey,
     api_secret: process.env.CLOUDINARY_API_SECRET,
     secure: true,
   });
@@ -275,6 +283,40 @@ async function requireAuth(req, res, next) {
   }
 }
 
+async function checkBlocked(user1, user2) {
+  return isBlockedBetween(user1, user2);
+}
+
+async function checkPrivateProfile(userId, viewerId) {
+  return canViewPrivateProfile(userId, viewerId);
+}
+
+function requireNotBlocked(resolveTargetUserId) {
+  return async (req, res, next) => {
+    const targetUserId = String(resolveTargetUserId(req) || "").trim();
+    if (!targetUserId) {
+      return res.status(400).json({ message: "User id is required" });
+    }
+    if (await checkBlocked(req.user._id, targetUserId)) {
+      return res.status(403).json({ message: "Profile unavailable" });
+    }
+    return next();
+  };
+}
+
+function requirePrivateProfileAccess(resolveTargetUserId) {
+  return async (req, res, next) => {
+    const targetUserId = String(resolveTargetUserId(req) || "").trim();
+    if (!targetUserId) {
+      return res.status(400).json({ message: "User id is required" });
+    }
+    if (!(await checkPrivateProfile(targetUserId, req.user._id))) {
+      return res.status(403).json({ message: "This account is private" });
+    }
+    return next();
+  };
+}
+
 function isMultipartRequest(req) {
   return String(req.headers["content-type"] || "").toLowerCase().includes("multipart/form-data");
 }
@@ -354,14 +396,6 @@ async function uploadFileToCloudinary(file, options = {}) {
       folder: "spark-app/posts",
       resource_type: "auto",
       ...options,
-    });
-
-    console.log("[cloudinary] Upload success:", {
-      public_id: result?.public_id,
-      resource_type: result?.resource_type,
-      bytes: result?.bytes,
-      duration: result?.duration,
-      secure_url: result?.secure_url,
     });
 
     return result;
@@ -548,8 +582,14 @@ io.on("connection", (socket) => {
       if (!sender || !receiver) {
         return;
       }
+      if (await checkBlocked(fromUserId, toUserId)) {
+        return;
+      }
 
-      const message = await createMessage(fromUserId, toUserId, messageText);
+      const message = await createMessage(fromUserId, toUserId, {
+        text: messageText,
+        isRequest: await isRestrictedBy(toUserId, fromUserId),
+      });
       await broadcastMessageEvent(message);
       if (toUserId === AI_BOT_ALIAS_ID) {
         await handleAiChatReply(fromUserId, messageText);
@@ -674,6 +714,13 @@ async function handleProfileUpdate(req, res) {
       displayName: req.body?.displayName,
       bio: req.body?.bio,
       avatar: avatarUrl,
+      isPrivate: typeof req.body?.isPrivate === "boolean"
+        ? req.body.isPrivate
+        : String(req.body?.isPrivate || "").trim() === "true"
+          ? true
+          : String(req.body?.isPrivate || "").trim() === "false"
+            ? false
+            : undefined,
     }));
   } catch (error) {
     console.error("[profile] Update failed:", error);
@@ -683,7 +730,7 @@ async function handleProfileUpdate(req, res) {
 
 app.put("/api/auth/profile", requireAuth, handleProfileUpdate);
 app.get("/api/users/me", requireAuth, async (req, res) => {
-  const profile = await getUserProfileSummary(req.user._id);
+  const profile = await getUserProfileSummary(req.user._id, req.user._id);
   if (!profile) {
     return res.status(404).json({ message: "User not found" });
   }
@@ -743,36 +790,85 @@ app.get("/api/users/stories", requireAuth, async (req, res) => res.json(await ge
 app.get("/api/users/online", requireAuth, async (req, res) => res.json(await getOnlineUsers(req.user._id)));
 app.get("/api/users/search", requireAuth, async (req, res) => {
   const queryText = String(req.query.q || "").trim();
-  res.json(queryText ? await searchUsers(queryText) : []);
+  res.json(queryText ? await searchUsers(queryText, req.user._id) : []);
 });
 app.get("/api/users/me/posts", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
 app.get("/api/users/me/comments", requireAuth, async (req, res) => res.json(await getUserComments(req.user._id, req.user._id)));
 app.get("/api/users/me/likes", requireAuth, async (req, res) => res.json(await getLikedPosts(req.user._id, req.user._id)));
 app.get("/api/users/me/followers", requireAuth, async (req, res) => res.json(await getFollowersList(req.user._id)));
 app.get("/api/users/me/following", requireAuth, async (req, res) => res.json(await getFollowingList(req.user._id)));
-app.get("/api/users/:id/posts", requireAuth, async (req, res) => {
+app.get(
+  "/api/users/:id/posts",
+  requireAuth,
+  requireNotBlocked((req) => req.params.id),
+  requirePrivateProfileAccess((req) => req.params.id),
+  async (req, res) => {
   res.json(await getUserPosts(req.params.id, req.user._id));
-});
-app.get("/api/users/:id/reels", requireAuth, async (req, res) => {
-  res.json(await getUserReels(req.params.id, req.user._id));
-});
-app.get("/api/users/:id/followers", requireAuth, async (req, res) => {
+  }
+);
+app.get(
+  "/api/users/:id/reels",
+  requireAuth,
+  requireNotBlocked((req) => req.params.id),
+  requirePrivateProfileAccess((req) => req.params.id),
+  async (req, res) => {
+    res.json(await getUserReels(req.params.id, req.user._id));
+  }
+);
+app.get(
+  "/api/users/:id/followers",
+  requireAuth,
+  requireNotBlocked((req) => req.params.id),
+  requirePrivateProfileAccess((req) => req.params.id),
+  async (req, res) => {
   res.json(await getFollowersList(req.params.id));
-});
-app.get("/api/users/:id/following", requireAuth, async (req, res) => {
-  res.json(await getFollowingList(req.params.id));
-});
-app.get("/api/users/:id", requireAuth, async (req, res) => {
-  const profile = await getUserProfileSummary(req.params.id);
+  }
+);
+app.get(
+  "/api/users/:id/following",
+  requireAuth,
+  requireNotBlocked((req) => req.params.id),
+  requirePrivateProfileAccess((req) => req.params.id),
+  async (req, res) => {
+    res.json(await getFollowingList(req.params.id));
+  }
+);
+app.get("/api/users/:id", requireAuth, requireNotBlocked((req) => req.params.id), async (req, res) => {
+  const profile = await getUserProfileSummary(req.params.id, req.user._id);
   if (!profile) return res.status(404).json({ message: "User not found" });
   res.json(profile);
 });
 app.post("/api/users/:id/follow", requireAuth, async (req, res) => {
   if (req.params.id === req.user._id) return res.status(400).json({ message: "You cannot follow yourself" });
+  if (await checkBlocked(req.user._id, req.params.id)) {
+    return res.status(403).json({ message: "You cannot follow this user" });
+  }
   const target = await fetchPublicUserById(req.params.id);
   if (!target) return res.status(404).json({ message: "User not found" });
   const result = await toggleFollow(req.user._id, req.params.id);
   res.json(result.profile);
+});
+app.post("/api/users/block/:id", requireAuth, async (req, res) => {
+  if (req.params.id === req.user._id) return res.status(400).json({ message: "You cannot block yourself" });
+  const target = await fetchPublicUserById(req.params.id);
+  if (!target) return res.status(404).json({ message: "User not found" });
+  await blockUser(req.user._id, req.params.id);
+  res.json({ success: true });
+});
+app.delete("/api/users/block/:id", requireAuth, async (req, res) => {
+  await unblockUser(req.user._id, req.params.id);
+  res.json({ success: true });
+});
+app.post("/api/users/restrict/:id", requireAuth, async (req, res) => {
+  if (req.params.id === req.user._id) return res.status(400).json({ message: "You cannot restrict yourself" });
+  const target = await fetchPublicUserById(req.params.id);
+  if (!target) return res.status(404).json({ message: "User not found" });
+  await restrictUser(req.user._id, req.params.id);
+  res.json({ success: true });
+});
+app.delete("/api/users/restrict/:id", requireAuth, async (req, res) => {
+  await unrestrictUser(req.user._id, req.params.id);
+  res.json({ success: true });
 });
 
 app.get("/api/posts/feed", requireAuth, async (req, res) => {
@@ -1020,13 +1116,17 @@ Rules:
   }
 });
 app.get("/api/posts/mine", requireAuth, async (req, res) => res.json(await getUserPosts(req.user._id, req.user._id)));
-app.get("/api/posts/user/:id", requireAuth, async (req, res) => res.json(await getUserPosts(req.params.id, req.user._id)));
+app.get("/api/posts/user/:id", requireAuth, async (req, res) => {
+  if (await checkBlocked(req.user._id, req.params.id)) {
+    return res.status(403).json({ message: "Profile unavailable" });
+  }
+  if (!(await checkPrivateProfile(req.params.id, req.user._id))) {
+    return res.status(403).json({ message: "This account is private" });
+  }
+  return res.json(await getUserPosts(req.params.id, req.user._id));
+});
 app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
   try {
-    console.log("[posts] Upload started", {
-      bodyKeys: Object.keys(req.body || {}),
-      fileCount: Array.isArray(req.files) ? req.files.length : 0,
-    });
     const caption = String(req.body.caption || "").trim();
     const uploadedFiles = Array.isArray(req.files) ? req.files : [];
     const media = [];
@@ -1044,11 +1144,6 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
     }
 
     const createdPost = await createPost({ authorId: req.user._id, caption, media });
-    console.log("[posts] DB save success:", {
-      postId: createdPost?._id,
-      authorId: req.user._id,
-      mediaCount: media.length,
-    });
     res.json(createdPost);
   } catch (error) {
     console.error("[posts] Create failed:", error);
@@ -1058,14 +1153,6 @@ app.post("/api/posts", requireAuth, upload.any(), async (req, res) => {
 app.post("/api/reels", requireAuth, async (req, res) => {
   try {
     await runSingleFileUpload("video")(req, res);
-
-    console.log("[reels] Upload started", {
-      captionLength: String(req.body?.caption || "").trim().length,
-      hasFile: Boolean(req.file),
-      mimetype: req.file?.mimetype || null,
-      size: req.file?.size || null,
-    });
-    console.log("[reels] req.file:", req.file);
 
     if (!cloudinaryConfigured) {
       console.error("[reels] Missing Cloudinary env vars:", missingCloudinaryEnvVars);
@@ -1095,14 +1182,6 @@ app.post("/api/reels", requireAuth, async (req, res) => {
       resource_type: "video",
     });
 
-    console.log("[reels] Cloudinary response:", {
-      public_id: uploadedAsset?.public_id,
-      resource_type: uploadedAsset?.resource_type,
-      bytes: uploadedAsset?.bytes,
-      duration: uploadedAsset?.duration,
-      secure_url: uploadedAsset?.secure_url,
-    });
-
     if (!uploadedAsset?.secure_url) {
       return res.status(502).json({
         message: "Cloudinary upload did not return a usable video URL",
@@ -1119,12 +1198,6 @@ app.post("/api/reels", requireAuth, async (req, res) => {
           type: "video",
         },
       ],
-    });
-
-    console.log("[reels] DB save success:", {
-      postId: createdReel?._id,
-      authorId: req.user._id,
-      secure_url: uploadedAsset.secure_url,
     });
 
     return res.json(createdReel);
@@ -1286,16 +1359,20 @@ app.post("/api/posts/:id/like", requireAuth, async (req, res) => {
   res.json(post);
 });
 app.post("/api/posts/:id/comment", requireAuth, async (req, res) => {
-  const text = String(req.body.text || "").trim();
-  if (!text) return res.status(400).json({ message: "Comment text is required" });
-  const post = await addComment(req.params.id, req.user._id, text);
-  if (!post) return res.status(404).json({ message: "Post not found" });
-  res.json(post);
+  try {
+    const text = String(req.body.text || "").trim();
+    if (!text) return res.status(400).json({ message: "Comment text is required" });
+    const post = await addComment(req.params.id, req.user._id, text);
+    if (!post) return res.status(404).json({ message: "Post not found" });
+    res.json(post);
+  } catch (error) {
+    return res.status(error?.statusCode || 500).json({ message: error?.message || "Comment failed" });
+  }
 });
 
 app.get("/api/notifications", requireAuth, async (req, res) => {
   try {
-    res.json(await getNotifications(req.user._id));
+    res.json({ success: true, data: await getNotifications(req.user._id) });
   } catch (error) {
     console.error("[notifications] Read failed:", error);
     res.status(500).json({ message: "Couldn't load notifications" });
@@ -1314,13 +1391,13 @@ app.post("/api/notifications", requireAuth, async (req, res) => {
       return res.status(400).json({ message: "userId and type are required" });
     }
 
-    res.json(await createNotification({
+    res.json({ success: true, data: await createNotification({
       userId,
       senderId,
       type,
       postId,
       reelId,
-    }));
+    }) });
   } catch (error) {
     console.error("[notifications] Create failed:", error);
     res.status(error?.statusCode || 500).json({
@@ -1332,7 +1409,7 @@ app.post("/api/notifications", requireAuth, async (req, res) => {
 app.get("/api/posts/:id", requireAuth, async (req, res) => {
   const post = await getSinglePost(req.params.id, req.user._id);
   if (!post) return res.status(404).json({ message: "Post not found" });
-  res.json(post);
+  res.json({ success: true, data: post });
 });
 
 app.patch("/api/notifications/:id/read", requireAuth, async (req, res) => {
@@ -1342,7 +1419,7 @@ app.patch("/api/notifications/:id/read", requireAuth, async (req, res) => {
       return res.status(404).json({ message: "Notification not found" });
     }
 
-    res.json(notification);
+    res.json({ success: true, data: notification });
   } catch (error) {
     console.error("[notifications] Read update failed:", error);
     res.status(500).json({ message: "Couldn't update notification" });
@@ -1374,6 +1451,9 @@ app.get("/api/messages/stream", async (req, res) => {
   });
 });
 app.get("/api/messages/:userId", requireAuth, async (req, res) => {
+  if (await checkBlocked(req.user._id, req.params.userId)) {
+    return res.status(403).json({ message: "Messaging unavailable" });
+  }
   const otherUser = await fetchPublicUserById(req.params.userId);
   if (!otherUser) return res.status(404).json({ message: "User not found" });
   const thread = await getThread(req.user._id, req.params.userId);
@@ -1381,11 +1461,17 @@ app.get("/api/messages/:userId", requireAuth, async (req, res) => {
   res.json(thread);
 });
 app.post("/api/messages/:userId", requireAuth, async (req, res) => {
+  if (await checkBlocked(req.user._id, req.params.userId)) {
+    return res.status(403).json({ message: "Messaging unavailable" });
+  }
   const otherUser = await fetchPublicUserById(req.params.userId);
   if (!otherUser) return res.status(404).json({ message: "User not found" });
   const text = String(req.body.text || "").trim();
   if (!text) return res.status(400).json({ message: "Message text is required" });
-  const message = await createMessage(req.user._id, req.params.userId, text);
+  const message = await createMessage(req.user._id, req.params.userId, {
+    text,
+    isRequest: await isRestrictedBy(req.params.userId, req.user._id),
+  });
   await broadcastMessageEvent(message);
   if (req.params.userId === AI_BOT_ALIAS_ID) {
     await handleAiChatReply(req.user._id, text);
@@ -1393,9 +1479,6 @@ app.post("/api/messages/:userId", requireAuth, async (req, res) => {
   res.json(message);
 });
 app.post("/api/messages/share", requireAuth, async (req, res) => {
-  console.log("BODY:", req.body);
-  console.log("USER:", req.user);
-
   try {
     if (!req.user || !req.user.id) {
       return res.status(401).json({ error: "Unauthorized" });
@@ -1418,6 +1501,9 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
     if (!otherUser) {
       return res.status(404).json({ error: "User not found" });
     }
+    if (await checkBlocked(req.user._id, normalizedReceiverId)) {
+      return res.status(403).json({ error: "Messaging unavailable" });
+    }
 
     const content = await getSinglePost(normalizedPostId || normalizedReelId, req.user.id);
     if (!content) {
@@ -1433,15 +1519,14 @@ app.post("/api/messages/share", requireAuth, async (req, res) => {
       return res.status(400).json({ error: "That item must be shared as a post" });
     }
 
-    const message = await createSharedMessage(
-      req.user.id,
-      normalizedReceiverId,
-      normalizedPostId,
-      normalizedReelId
-    );
+    const message = await createMessage(req.user.id, normalizedReceiverId, {
+      postId: normalizedPostId,
+      reelId: normalizedReelId,
+      isRequest: await isRestrictedBy(normalizedReceiverId, req.user._id),
+    });
     await broadcastMessageEvent(message);
 
-    return res.json({ success: true });
+    return res.json({ success: true, data: message });
   } catch (err) {
     console.error(" SHARE ERROR:", err);
     return res.status(500).json({ error: err.message });

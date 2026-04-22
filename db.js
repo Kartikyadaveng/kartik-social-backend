@@ -91,6 +91,10 @@ function rowToUser(row) {
     followers: row.followers || [],
     following: row.following || [],
     isOnline: row.is_online,
+    isPrivate: Boolean(row.is_private),
+    isBlockedByMe: Boolean(row.is_blocked_by_viewer),
+    isRestrictedByMe: Boolean(row.is_restricted_by_viewer),
+    hasRestrictedMe: Boolean(row.has_restricted_viewer),
     lastSeen: row.last_seen,
     createdAt: row.created_at,
   };
@@ -205,7 +209,7 @@ async function markUserOffline(userId, client = pool) {
   await client.query(`UPDATE users SET is_online = FALSE, last_seen = NOW() WHERE id = $1`, [userId]);
 }
 
-async function updateUserProfile(userId, { username, displayName, bio, avatar }, client = pool) {
+async function updateUserProfile(userId, { username, displayName, bio, avatar, isPrivate }, client = pool) {
   const normalizedUsername =
     typeof username === "string" && username.trim()
       ? username.trim().toLowerCase()
@@ -231,7 +235,8 @@ async function updateUserProfile(userId, { username, displayName, bio, avatar },
         username = COALESCE($2, username),
         display_name = COALESCE($3, display_name),
         bio = COALESCE($4, bio),
-        avatar = COALESCE($5, avatar)
+        avatar = COALESCE($5, avatar),
+        is_private = COALESCE($6, is_private)
       WHERE id = $1
     `,
     [
@@ -240,6 +245,7 @@ async function updateUserProfile(userId, { username, displayName, bio, avatar },
       typeof displayName === "string" && displayName.trim() ? displayName.trim() : null,
       typeof bio === "string" ? bio.trim() : null,
       typeof avatar === "string" && avatar.trim() ? avatar.trim() : null,
+      typeof isPrivate === "boolean" ? isPrivate : null,
     ]
   );
   return fetchPublicUserById(userId, client);
@@ -249,11 +255,39 @@ async function updateUserPassword(userId, passwordHash, client = pool) {
   await client.query(`UPDATE users SET password = $2 WHERE id = $1`, [userId, passwordHash]);
 }
 
-async function getUserProfileSummary(userId, client = pool) {
+async function getUserProfileSummary(userId, viewerId = null, client = pool) {
   const user = await fetchPublicUserById(userId, client);
   if (!user) {
     return null;
   }
+
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
+  const relationshipRows = normalizedViewerId
+    ? (await client.query(
+      `
+        SELECT
+          EXISTS (
+            SELECT 1
+            FROM user_blocks ub
+            WHERE ub.blocker_id = $2
+              AND ub.blocked_id = $1
+          ) AS is_blocked_by_viewer,
+          EXISTS (
+            SELECT 1
+            FROM user_restrictions ur
+            WHERE ur.user_id = $2
+              AND ur.restricted_user_id = $1
+          ) AS is_restricted_by_viewer,
+          EXISTS (
+            SELECT 1
+            FROM user_restrictions ur
+            WHERE ur.user_id = $1
+              AND ur.restricted_user_id = $2
+          ) AS has_restricted_viewer
+      `,
+      [toDatabaseUserId(userId), normalizedViewerId]
+    )).rows
+    : [{}];
 
   const { rows } = await client.query(
     `
@@ -267,6 +301,9 @@ async function getUserProfileSummary(userId, client = pool) {
 
   return {
     ...user,
+    isBlockedByMe: Boolean(relationshipRows[0]?.is_blocked_by_viewer),
+    isRestrictedByMe: Boolean(relationshipRows[0]?.is_restricted_by_viewer),
+    hasRestrictedMe: Boolean(relationshipRows[0]?.has_restricted_viewer),
     stats: {
       posts: rows[0]?.posts_count || 0,
       followers: rows[0]?.followers_count || 0,
@@ -487,19 +524,45 @@ async function getStoryViewers(storyId, requesterId = null, client = pool) {
 }
 
 async function getOnlineUsers(userId, client = pool) {
-  const { rows } = await client.query(`SELECT id FROM users WHERE id <> $1 AND is_online = TRUE ORDER BY username ASC`, [userId]);
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT u.id
+      FROM users u
+      WHERE u.id <> $1
+        AND u.is_online = TRUE
+        AND NOT EXISTS (
+          SELECT 1
+          FROM user_blocks ub
+          WHERE (ub.blocker_id = u.id AND ub.blocked_id = $1)
+             OR (ub.blocker_id = $1 AND ub.blocked_id = u.id)
+        )
+      ORDER BY u.username ASC
+    `,
+    [normalizedUserId]
+  );
   return fetchUsersByIds(rows.map((row) => row.id), client);
 }
 
-async function searchUsers(queryText, client = pool) {
+async function searchUsers(queryText, viewerId = null, client = pool) {
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
   const { rows } = await client.query(
     `
-      SELECT id
-      FROM users
-      WHERE LOWER(username) LIKE $1 OR LOWER(display_name) LIKE $1 OR LOWER(COALESCE(bio, '')) LIKE $1
-      ORDER BY username ASC
+      SELECT u.id
+      FROM users u
+      WHERE (LOWER(u.username) LIKE $1 OR LOWER(u.display_name) LIKE $1 OR LOWER(COALESCE(u.bio, '')) LIKE $1)
+        AND (
+          $2::uuid IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+            FROM user_blocks ub
+            WHERE (ub.blocker_id = u.id AND ub.blocked_id = $2::uuid)
+               OR (ub.blocker_id = $2::uuid AND ub.blocked_id = u.id)
+          )
+        )
+      ORDER BY u.username ASC
     `,
-    [`%${queryText.toLowerCase()}%`]
+    [`%${queryText.toLowerCase()}%`, normalizedViewerId]
   );
   const users = await fetchUsersByIds(rows.map((row) => row.id), client);
   const normalizedQuery = queryText.toLowerCase();
@@ -533,7 +596,120 @@ async function toggleFollow(userId, targetId, client = pool) {
     isFollowing,
   };
 }
-async function fetchCommentsForPost(postId, client = pool) {
+
+async function isBlocked(blockerId, blockedId, client = pool) {
+  const normalizedBlockerId = toDatabaseUserId(blockerId);
+  const normalizedBlockedId = toDatabaseUserId(blockedId);
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2 LIMIT 1`,
+    [normalizedBlockerId, normalizedBlockedId]
+  );
+  return rowCount > 0;
+}
+
+async function isBlockedBetween(userA, userB, client = pool) {
+  return (await isBlocked(userA, userB, client)) || (await isBlocked(userB, userA, client));
+}
+
+async function blockUser(blockerId, blockedId, client = pool) {
+  const normalizedBlockerId = toDatabaseUserId(blockerId);
+  const normalizedBlockedId = toDatabaseUserId(blockedId);
+  await client.query(
+    `
+      INSERT INTO user_blocks (blocker_id, blocked_id, created_at)
+      VALUES ($1, $2, NOW())
+      ON CONFLICT (blocker_id, blocked_id) DO NOTHING
+    `,
+    [normalizedBlockerId, normalizedBlockedId]
+  );
+  await client.query(`DELETE FROM follows WHERE (follower_id = $1 AND following_id = $2) OR (follower_id = $2 AND following_id = $1)`, [
+    normalizedBlockerId,
+    normalizedBlockedId,
+  ]);
+  return true;
+}
+
+async function unblockUser(blockerId, blockedId, client = pool) {
+  const normalizedBlockerId = toDatabaseUserId(blockerId);
+  const normalizedBlockedId = toDatabaseUserId(blockedId);
+  await client.query(`DELETE FROM user_blocks WHERE blocker_id = $1 AND blocked_id = $2`, [normalizedBlockerId, normalizedBlockedId]);
+  return true;
+}
+
+async function restrictUser(userId, restrictedUserId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedRestrictedUserId = toDatabaseUserId(restrictedUserId);
+  await client.query(
+    `
+      INSERT INTO user_restrictions (user_id, restricted_user_id, created_at)
+      VALUES ($1, $2, NOW())
+      ON CONFLICT (user_id, restricted_user_id) DO NOTHING
+    `,
+    [normalizedUserId, normalizedRestrictedUserId]
+  );
+  return true;
+}
+
+async function unrestrictUser(userId, restrictedUserId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const normalizedRestrictedUserId = toDatabaseUserId(restrictedUserId);
+  await client.query(`DELETE FROM user_restrictions WHERE user_id = $1 AND restricted_user_id = $2`, [normalizedUserId, normalizedRestrictedUserId]);
+  return true;
+}
+
+async function isRestrictedBy(ownerId, targetUserId, client = pool) {
+  const normalizedOwnerId = toDatabaseUserId(ownerId);
+  const normalizedTargetUserId = toDatabaseUserId(targetUserId);
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM user_restrictions WHERE user_id = $1 AND restricted_user_id = $2 LIMIT 1`,
+    [normalizedOwnerId, normalizedTargetUserId]
+  );
+  return rowCount > 0;
+}
+
+async function canViewPrivateProfile(ownerId, viewerId, client = pool) {
+  const normalizedOwnerId = toDatabaseUserId(ownerId);
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
+  if (!normalizedOwnerId) return false;
+  if (!normalizedViewerId || normalizedOwnerId === normalizedViewerId) return true;
+  const owner = await fetchPublicUserById(normalizedOwnerId, client);
+  if (!owner) return false;
+  if (!owner.isPrivate) return true;
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2 LIMIT 1`,
+    [normalizedViewerId, normalizedOwnerId]
+  );
+  return rowCount > 0;
+}
+
+function buildViewerVisibilityClause(authorColumn, viewerParamIndex) {
+  return `
+    NOT EXISTS (
+      SELECT 1
+      FROM user_blocks ub
+      WHERE (ub.blocker_id = ${authorColumn} AND ub.blocked_id = $${viewerParamIndex}::uuid)
+         OR (ub.blocker_id = $${viewerParamIndex}::uuid AND ub.blocked_id = ${authorColumn})
+    )
+    AND (
+      ${authorColumn} = $${viewerParamIndex}::uuid
+      OR EXISTS (
+        SELECT 1
+        FROM users owner
+        WHERE owner.id = ${authorColumn}
+          AND COALESCE(owner.is_private, FALSE) = FALSE
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM follows f
+        WHERE f.following_id = ${authorColumn}
+          AND f.follower_id = $${viewerParamIndex}::uuid
+      )
+    )
+  `;
+}
+
+async function fetchCommentsForPost(postId, viewerId = null, client = pool) {
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
   const { rows } = await client.query(
     `
       SELECT
@@ -550,17 +726,31 @@ async function fetchCommentsForPost(postId, client = pool) {
         u.is_online,
         u.last_seen,
         u.created_at AS user_created_at,
+        p.author_id AS post_owner_id,
+        EXISTS (
+          SELECT 1
+          FROM user_restrictions ur
+          WHERE ur.user_id = p.author_id
+            AND ur.restricted_user_id = c.author_id
+        ) AS is_restricted_comment,
         COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = u.id), '{}') AS followers,
         COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = u.id), '{}') AS following
       FROM comments c
       JOIN users u ON u.id = c.author_id
+      JOIN posts p ON p.id = c.post_id
       WHERE c.post_id = $1
       ORDER BY c.created_at ASC
     `,
     [postId]
   );
 
-  return rows.map((row) => ({
+  return rows
+    .filter((row) => {
+      if (!row.is_restricted_comment) return true;
+      if (!normalizedViewerId) return false;
+      return normalizedViewerId === row.post_owner_id || normalizedViewerId === row.author_id;
+    })
+    .map((row) => ({
     _id: row.id,
     text: row.text,
     createdAt: row.created_at,
@@ -578,7 +768,7 @@ async function fetchCommentsForPost(postId, client = pool) {
       last_seen: row.last_seen,
       created_at: row.user_created_at,
     }),
-  }));
+    }));
 }
 
 const REACTION_TYPES = ["like", "love", "haha", "wow", "fire"];
@@ -785,7 +975,7 @@ async function hydratePosts(rows, client = pool, viewerId = null) {
         reactions: reactionSummary.counts,
         reactionTotal: reactionSummary.total,
         viewerReaction: reactionSummary.viewerReaction,
-        comments: await fetchCommentsForPost(row.id, client),
+        comments: await fetchCommentsForPost(row.id, viewerId, client),
         createdAt: row.created_at,
       };
     })
@@ -845,6 +1035,7 @@ async function fetchSharedContentPreviewMap(rows, client = pool) {
 }
 
 async function getSinglePost(postId, viewerId = null, client = pool) {
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
   const posts = await fetchPosts(
     `
       SELECT
@@ -857,8 +1048,9 @@ async function getSinglePost(postId, viewerId = null, client = pool) {
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
       FROM posts p
       WHERE p.id = $1
+        AND ${buildViewerVisibilityClause("p.author_id", 2)}
     `,
-    [postId],
+    [postId, normalizedViewerId],
     client,
     viewerId
   );
@@ -928,6 +1120,7 @@ async function markNotificationRead(notificationId, userId, client = pool) {
 }
 
 async function getFeedPosts(userId, offset, limit, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
   const totalResult = await client.query(
     `
       SELECT COUNT(*)::int AS total
@@ -937,7 +1130,9 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
         FROM post_media pm
         WHERE pm.post_id = p.id AND pm.type = 'video'
       )
-    `
+        AND ${buildViewerVisibilityClause("p.author_id", 1)}
+    `,
+    [normalizedUserId]
   );
 
   const items = await fetchPosts(
@@ -956,10 +1151,11 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
         FROM post_media pm
         WHERE pm.post_id = p.id AND pm.type = 'video'
       )
+        AND ${buildViewerVisibilityClause("p.author_id", 3)}
       ORDER BY p.created_at DESC
       LIMIT $1 OFFSET $2
     `,
-    [limit, offset],
+    [limit, offset, normalizedUserId],
     client,
     userId
   );
@@ -970,7 +1166,15 @@ async function getFeedPosts(userId, offset, limit, client = pool) {
 }
 
 async function getExplorePosts(offset, limit, viewerId = null, client = pool) {
-  const totalResult = await client.query(`SELECT COUNT(*)::int AS total FROM posts`);
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
+  const totalResult = await client.query(
+    `
+      SELECT COUNT(*)::int AS total
+      FROM posts p
+      WHERE ${buildViewerVisibilityClause("p.author_id", 1)}
+    `,
+    [normalizedViewerId]
+  );
 
   const items = await fetchPosts(
     `
@@ -983,10 +1187,11 @@ async function getExplorePosts(offset, limit, viewerId = null, client = pool) {
         COALESCE((SELECT json_agg(json_build_object('url', pm.url, 'type', pm.type) ORDER BY pm.position ASC, pm.id ASC) FROM post_media pm WHERE pm.post_id = p.id), '[]'::json) AS media,
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
       FROM posts p
+      WHERE ${buildViewerVisibilityClause("p.author_id", 3)}
       ORDER BY ((SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) + (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id)) DESC, p.created_at DESC
       LIMIT $1 OFFSET $2
     `,
-    [limit, offset],
+    [limit, offset, normalizedViewerId],
     client,
     viewerId
   );
@@ -997,6 +1202,7 @@ async function getExplorePosts(offset, limit, viewerId = null, client = pool) {
 }
 
 async function getReelsPosts(offset, limit, viewerId = null, client = pool) {
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
   const totalResult = await client.query(
     `
       SELECT COUNT(*)::int AS total
@@ -1006,7 +1212,9 @@ async function getReelsPosts(offset, limit, viewerId = null, client = pool) {
         FROM post_media pm
         WHERE pm.post_id = p.id AND pm.type = 'video'
       )
-    `
+        AND ${buildViewerVisibilityClause("p.author_id", 1)}
+    `,
+    [normalizedViewerId]
   );
 
   const items = await fetchPosts(
@@ -1025,10 +1233,11 @@ async function getReelsPosts(offset, limit, viewerId = null, client = pool) {
         FROM post_media pm
         WHERE pm.post_id = p.id AND pm.type = 'video'
       )
+        AND ${buildViewerVisibilityClause("p.author_id", 3)}
       ORDER BY p.created_at DESC
       LIMIT $1 OFFSET $2
     `,
-    [limit, offset],
+    [limit, offset, normalizedViewerId],
     client,
     viewerId
   );
@@ -1039,6 +1248,7 @@ async function getReelsPosts(offset, limit, viewerId = null, client = pool) {
 }
 
 async function searchPosts(queryText, viewerId = null, client = pool) {
+  const normalizedViewerId = viewerId ? toDatabaseUserId(viewerId) : null;
   return fetchPosts(
     `
       SELECT
@@ -1051,10 +1261,11 @@ async function searchPosts(queryText, viewerId = null, client = pool) {
         COALESCE((SELECT array_agg(l.user_id ORDER BY l.user_id) FROM likes l WHERE l.post_id = p.id), '{}') AS likes
       FROM posts p
       JOIN users u ON u.id = p.author_id
-      WHERE LOWER(p.caption) LIKE $1 OR LOWER(u.username) LIKE $1 OR LOWER(u.display_name) LIKE $1
+      WHERE (LOWER(p.caption) LIKE $1 OR LOWER(u.username) LIKE $1 OR LOWER(u.display_name) LIKE $1)
+        AND ${buildViewerVisibilityClause("p.author_id", 2)}
       ORDER BY p.created_at DESC
     `,
-    [`%${queryText.toLowerCase()}%`],
+    [`%${queryText.toLowerCase()}%`, normalizedViewerId],
     client,
     viewerId
   );
@@ -1401,14 +1612,25 @@ async function toggleLike(postId, userId, client = pool) {
 }
 
 async function addComment(postId, userId, text, client = pool) {
-  const existing = await client.query(`SELECT 1 FROM posts WHERE id = $1`, [postId]);
+  const existing = await client.query(`SELECT author_id FROM posts WHERE id = $1`, [postId]);
   if (existing.rowCount === 0) return null;
+  const ownerId = existing.rows[0].author_id;
+  if (await isBlockedBetween(userId, ownerId, client)) {
+    const error = new Error("Profile unavailable");
+    error.statusCode = 403;
+    throw error;
+  }
+  if (!(await canViewPrivateProfile(ownerId, userId, client))) {
+    const error = new Error("This account is private");
+    error.statusCode = 403;
+    throw error;
+  }
   const target = await resolveReactionTarget({ postId }, client);
-  const ownerResult = await client.query(`SELECT author_id FROM posts WHERE id = $1`, [postId]);
+  const isRestrictedComment = await isRestrictedBy(ownerId, userId, client);
   await client.query(`INSERT INTO comments (id, post_id, author_id, text, created_at) VALUES ($1, $2, $3, $4, NOW())`, [uuidv4(), postId, userId, text]);
-  if (ownerResult.rows[0]?.author_id) {
+  if (ownerId && !isRestrictedComment) {
     await createNotification({
-      userId: ownerResult.rows[0].author_id,
+      userId: ownerId,
       senderId: userId,
       type: "comment",
       postId: target.kind === "post" ? postId : null,
@@ -1433,12 +1655,13 @@ function serializeMessage(row, sharedContentMap = new Map()) {
     sharedReel,
     createdAt: row.created_at,
     read: row.read,
+    isRequest: Boolean(row.is_request),
   };
 }
 
 const MESSAGE_SELECT = `
   SELECT
-    m.id, m.sender_id, m.receiver_id, m.text, m.post_id, m.reel_id, m.created_at, m.read,
+    m.id, m.sender_id, m.receiver_id, m.text, m.post_id, m.reel_id, m.created_at, m.read, m.is_request,
     su.username AS sender_username, su.display_name AS sender_display_name, su.email AS sender_email, su.avatar AS sender_avatar, su.bio AS sender_bio, su.is_online AS sender_is_online, su.last_seen AS sender_last_seen, su.created_at AS sender_created_at,
     COALESCE((SELECT array_agg(f.follower_id ORDER BY f.follower_id) FROM follows f WHERE f.following_id = su.id), '{}') AS sender_followers,
     COALESCE((SELECT array_agg(f.following_id ORDER BY f.following_id) FROM follows f WHERE f.follower_id = su.id), '{}') AS sender_following,
@@ -1453,6 +1676,9 @@ const MESSAGE_SELECT = `
 async function getThread(userId, otherUserId, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   const normalizedOtherUserId = toDatabaseUserId(otherUserId);
+  if (await isBlockedBetween(normalizedUserId, normalizedOtherUserId, client)) {
+    return [];
+  }
   await client.query(`UPDATE messages SET read = TRUE WHERE sender_id = $1 AND receiver_id = $2 AND read = FALSE`, [normalizedOtherUserId, normalizedUserId]);
   const { rows } = await client.query(`${MESSAGE_SELECT} WHERE (m.sender_id = $1 AND m.receiver_id = $2) OR (m.sender_id = $2 AND m.receiver_id = $1) ORDER BY m.created_at ASC`, [normalizedUserId, normalizedOtherUserId]);
   const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
@@ -1477,6 +1703,7 @@ async function createMessage(senderId, receiverId, payload, client = pool) {
   const text = typeof messageInput.text === "string" ? messageInput.text.trim() : "";
   const postId = String(messageInput.postId || "").trim() || null;
   const reelId = String(messageInput.reelId || "").trim() || null;
+  const isRequest = Boolean(messageInput.isRequest);
 
   if (!text && !postId && !reelId) {
     const error = new Error("Message content is required");
@@ -1490,13 +1717,19 @@ async function createMessage(senderId, receiverId, payload, client = pool) {
     throw error;
   }
 
+  if (await isBlockedBetween(normalizedSenderId, normalizedReceiverId, client)) {
+    const error = new Error("Messaging unavailable");
+    error.statusCode = 403;
+    throw error;
+  }
+
   const id = uuidv4();
   await client.query(
     `
-      INSERT INTO messages (id, sender_id, receiver_id, text, post_id, reel_id, created_at, read)
-      VALUES ($1, $2, $3, $4, $5, $6, NOW(), FALSE)
+      INSERT INTO messages (id, sender_id, receiver_id, text, post_id, reel_id, created_at, read, is_request)
+      VALUES ($1, $2, $3, $4, $5, $6, NOW(), FALSE, $7)
     `,
-    [id, normalizedSenderId, normalizedReceiverId, text || null, postId, reelId]
+    [id, normalizedSenderId, normalizedReceiverId, text || null, postId, reelId, isRequest]
   );
   const { rows } = await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [id]);
   const sharedContentMap = await fetchSharedContentPreviewMap(rows, client);
@@ -1562,6 +1795,9 @@ async function getConversations(userId, client = pool) {
   );
 
   const conversations = await Promise.all(rows.map(async (row) => {
+    if (await isBlockedBetween(normalizedUserId, row.participant_id, client)) {
+      return null;
+    }
     const messageRows = (await client.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [row.message_id])).rows;
     const sharedContentMap = await fetchSharedContentPreviewMap(messageRows, client);
 
@@ -1573,8 +1809,10 @@ async function getConversations(userId, client = pool) {
     };
   }));
 
-  if (!conversations.some((conversation) => conversation.participant?._id === AI_BOT_ALIAS_ID)) {
-    conversations.unshift({
+  const visibleConversations = conversations.filter(Boolean);
+
+  if (!visibleConversations.some((conversation) => conversation.participant?._id === AI_BOT_ALIAS_ID)) {
+    visibleConversations.unshift({
       _id: AI_BOT_ALIAS_ID,
       participant: createAiBotUser(),
       lastMessage: null,
@@ -1582,7 +1820,7 @@ async function getConversations(userId, client = pool) {
     });
   }
 
-  return conversations;
+  return visibleConversations;
 }
 module.exports = {
   pool,
@@ -1611,6 +1849,14 @@ module.exports = {
   rowToStory,
   getOnlineUsers,
   searchUsers,
+  isBlocked,
+  isBlockedBetween,
+  blockUser,
+  unblockUser,
+  restrictUser,
+  unrestrictUser,
+  isRestrictedBy,
+  canViewPrivateProfile,
   toggleFollow,
   getFeedPosts,
   getExplorePosts,
