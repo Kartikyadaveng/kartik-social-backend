@@ -636,6 +636,21 @@ async function unblockUser(blockerId, blockedId, client = pool) {
   return true;
 }
 
+async function getBlockedUsers(userId, client = pool) {
+  const normalizedUserId = toDatabaseUserId(userId);
+  const { rows } = await client.query(
+    `
+      SELECT u.*
+      FROM user_blocks ub
+      INNER JOIN users u ON u.id = ub.blocked_id
+      WHERE ub.blocker_id = $1
+      ORDER BY ub.created_at DESC
+    `,
+    [normalizedUserId]
+  );
+  return rows.map((row) => rowToPublicUser(row));
+}
+
 async function restrictUser(userId, restrictedUserId, client = pool) {
   const normalizedUserId = toDatabaseUserId(userId);
   const normalizedRestrictedUserId = toDatabaseUserId(restrictedUserId);
@@ -1853,6 +1868,7 @@ module.exports = {
   isBlockedBetween,
   blockUser,
   unblockUser,
+  getBlockedUsers,
   restrictUser,
   unrestrictUser,
   isRestrictedBy,

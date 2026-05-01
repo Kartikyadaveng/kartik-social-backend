@@ -38,6 +38,7 @@ const {
   isBlockedBetween,
   blockUser,
   unblockUser,
+  getBlockedUsers,
   restrictUser,
   unrestrictUser,
   isRestrictedBy,
@@ -862,6 +863,9 @@ app.post("/api/users/block/:id", requireAuth, async (req, res) => {
 app.delete("/api/users/block/:id", requireAuth, async (req, res) => {
   await unblockUser(req.user._id, req.params.id);
   res.json({ success: true });
+});
+app.get("/api/users/blocked", requireAuth, async (req, res) => {
+  res.json(await getBlockedUsers(req.user._id));
 });
 app.post("/api/users/restrict/:id", requireAuth, async (req, res) => {
   if (req.params.id === req.user._id) return res.status(400).json({ message: "You cannot restrict yourself" });
