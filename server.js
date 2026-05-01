@@ -34,6 +34,7 @@ const {
   markNotificationRead,
   getOnlineUsers,
   searchUsers,
+  isBlocked,
   isBlockedBetween,
   blockUser,
   unblockUser,
@@ -833,7 +834,10 @@ app.get(
     res.json(await getFollowingList(req.params.id));
   }
 );
-app.get("/api/users/:id", requireAuth, requireNotBlocked((req) => req.params.id), async (req, res) => {
+app.get("/api/users/:id", requireAuth, async (req, res) => {
+  if (await isBlocked(req.params.id, req.user._id)) {
+    return res.status(403).json({ message: "Profile unavailable" });
+  }
   const profile = await getUserProfileSummary(req.params.id, req.user._id);
   if (!profile) return res.status(404).json({ message: "User not found" });
   res.json(profile);
