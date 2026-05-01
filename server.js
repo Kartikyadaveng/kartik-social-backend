@@ -72,10 +72,10 @@ const {
   AI_BOT_ALIAS_ID,
 } = require("./db");
 const {
-  generateGeminiReply,
-  getGeminiApiKey,
-  getGeminiModelOverride,
-} = require("./gemini");
+  generateOpenRouterReply,
+  getOpenRouterApiKey,
+  getOpenRouterModel,
+} = require("./openrouter");
 const {
   createLogger,
   deleteUserData,
@@ -101,8 +101,8 @@ const cloudinaryConfigured = Boolean(
   cloudinaryApiKey &&
   process.env.CLOUDINARY_API_SECRET
 );
-const geminiApiKey = getGeminiApiKey();
-const configuredGeminiModel = getGeminiModelOverride();
+const openRouterApiKey = getOpenRouterApiKey();
+const configuredOpenRouterModel = getOpenRouterModel();
 const adminSecret = String(process.env.ADMIN_SECRET || "").trim();
 const missingCloudinaryEnvVars = [
   "CLOUDINARY_CLOUD_NAME",
@@ -498,14 +498,14 @@ async function createAiReplyMessage(userId, text) {
   ].join("\n");
 
   try {
-    const result = await generateGeminiReply(replyPrompt);
+    const result = await generateOpenRouterReply(replyPrompt);
     return result.reply;
   } catch (error) {
-    console.error("[ai-chat] Gemini reply failed:", {
+    console.error("[ai-chat] AI reply failed:", {
       message: error?.message,
       statusCode: error?.statusCode,
       code: error?.code,
-      attemptedModels: error?.attemptedModels || [],
+      model: configuredOpenRouterModel || null,
     });
     return "I hit a temporary issue. Try asking again in a moment.";
   }
@@ -1026,6 +1026,8 @@ app.put("/api/admin/users/:id/verify", requireAuth, async (req, res) => {
   }
 });
 app.post("/api/ai/chat", requireAuth, async (req, res) => {
+  const configuredModel = getOpenRouterModel();
+
   try {
     const mode = String(req.body?.mode || "chat").trim();
     const input = String(req.body?.message || req.body?.input || "").trim();
@@ -1043,7 +1045,7 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
       prompt = `You are an assistant inside a social app. Respond clearly and concisely.\n\nUser: ${input}`;
     }
 
-    const result = await generateGeminiReply(prompt);
+    const result = await generateOpenRouterReply(prompt);
     return res.json({
       reply: result.reply,
       text: result.reply,
@@ -1054,13 +1056,15 @@ app.post("/api/ai/chat", requireAuth, async (req, res) => {
       message: error?.message,
       statusCode: error?.statusCode,
       code: error?.code,
-      attemptedModels: error?.attemptedModels || [],
+      configured: Boolean(getOpenRouterApiKey()),
+      model: configuredModel || null,
       cause: error?.cause || null,
     });
     return res.status(error?.statusCode || 500).json({
       message: error?.message || "AI request failed",
-      attemptedModels: error?.attemptedModels || [],
-      configured: Boolean(geminiApiKey),
+      configured: Boolean(getOpenRouterApiKey()),
+      model: configuredModel || null,
+      provider: "openrouter",
     });
   }
 });
@@ -1106,7 +1110,7 @@ Rules:
 - Make it catchy and modern
 - Return only the bio text`;
 
-    const result = await generateGeminiReply(prompt);
+    const result = await generateOpenRouterReply(prompt);
     return res.json({ bio: result.reply });
   } catch (error) {
     console.error("[ai-bio] Generation failed:", error);
@@ -1674,8 +1678,8 @@ async function start() {
     apiBaseUrl: API_BASE_URL,
     hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
     cloudinaryConfigured,
-    geminiConfigured: Boolean(geminiApiKey),
-    geminiModelOverride: configuredGeminiModel || null,
+    openRouterConfigured: Boolean(openRouterApiKey),
+    openRouterModel: configuredOpenRouterModel || null,
     missingCloudinaryEnvVars,
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
