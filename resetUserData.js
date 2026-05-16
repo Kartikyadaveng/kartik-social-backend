@@ -35,9 +35,10 @@ function createLogger(log = console.log, error = console.error) {
 }
 
 function configureCloudinary(logger) {
+  const cloudinaryApiKey = String(process.env.CLOUDINARY_KEY || process.env.CLOUDINARY_API_KEY || "").trim();
   const isConfigured = Boolean(
     process.env.CLOUDINARY_CLOUD_NAME &&
-    process.env.CLOUDINARY_API_KEY &&
+    cloudinaryApiKey &&
     process.env.CLOUDINARY_API_SECRET
   );
 
@@ -48,7 +49,7 @@ function configureCloudinary(logger) {
 
   cloudinary.config({
     cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
+    api_key: cloudinaryApiKey,
     api_secret: process.env.CLOUDINARY_API_SECRET,
     secure: true,
   });
