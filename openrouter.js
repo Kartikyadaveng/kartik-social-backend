@@ -16,15 +16,26 @@ function getOpenRouterModel() {
   return String(process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL).trim();
 }
 
+function getOpenRouterReferer() {
+  const rawValue =
+    process.env.BACKEND_PUBLIC_URL ||
+    process.env.FRONTEND_URL ||
+    process.env.RAILWAY_PUBLIC_DOMAIN ||
+    "http://localhost:3000";
+
+  const trimmed = String(rawValue || "").trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  return `https://${trimmed}`;
+}
+
 function getOpenRouterHeaders() {
   return {
     Authorization: `Bearer ${getOpenRouterApiKey()}`,
     "Content-Type": "application/json",
-    "HTTP-Referer": String(
-      process.env.BACKEND_PUBLIC_URL ||
-      process.env.CORS_ORIGIN ||
-      "https://kartik-social-api.onrender.com"
-    ).trim(),
+    "HTTP-Referer": getOpenRouterReferer(),
     "X-Title": "Spark Social App",
   };
 }

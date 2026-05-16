@@ -88,15 +88,10 @@ const { runMigrationsWithRetry } = require("./migrate");
 
 const app = express();
 const server = http.createServer(app);
-const PORT = Number.parseInt(process.env.PORT || "5000", 10);
+const PORT = Number.parseInt(process.env.PORT || "3000", 10);
 const HOST = "0.0.0.0";
-const API_BASE_URL = process.env.BACKEND_PUBLIC_URL || "https://spark-app-api.onrender.com";
 const DB_BOOT_RETRIES = Math.max(1, Number.parseInt(process.env.DB_BOOT_RETRIES || "20", 10));
 const DB_BOOT_DELAY_MS = Math.max(1000, Number.parseInt(process.env.DB_BOOT_DELAY_MS || "5000", 10));
-const corsOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "")
-  .split(",")
-  .map((origin) => origin.trim())
-  .filter(Boolean);
 const cloudinaryApiKey = String(process.env.CLOUDINARY_KEY || process.env.CLOUDINARY_API_KEY || "").trim();
 const cloudinaryConfigured = Boolean(
   process.env.CLOUDINARY_CLOUD_NAME &&
@@ -111,6 +106,51 @@ const missingCloudinaryEnvVars = [
   cloudinaryApiKey ? null : "CLOUDINARY_KEY",
   "CLOUDINARY_API_SECRET",
 ].filter(Boolean);
+
+function normalizeOrigin(origin) {
+  return String(origin || "").trim().replace(/\/+$/, "");
+}
+
+function expandPublicUrl(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return normalizeOrigin(trimmed);
+  }
+
+  return normalizeOrigin(`https://${trimmed}`);
+}
+
+function parseAllowedOrigins(...values) {
+  return Array.from(
+    new Set(
+      values
+        .flatMap((value) => String(value || "").split(","))
+        .map((origin) => expandPublicUrl(origin))
+        .filter(Boolean)
+    )
+  );
+}
+
+const API_BASE_URL =
+  expandPublicUrl(process.env.BACKEND_PUBLIC_URL) ||
+  expandPublicUrl(process.env.RAILWAY_PUBLIC_DOMAIN) ||
+  `http://localhost:${PORT}`;
+const corsOrigins = parseAllowedOrigins(
+  process.env.CORS_ORIGIN,
+  process.env.FRONTEND_URL
+);
+
+function isAllowedOrigin(origin) {
+  if (!origin || corsOrigins.length === 0) {
+    return true;
+  }
+
+  return corsOrigins.includes(normalizeOrigin(origin));
+}
 
 if (cloudinaryConfigured) {
   cloudinary.config({
@@ -130,7 +170,7 @@ const state = {
 const io = new Server(server, {
   cors: {
     origin(origin, callback) {
-      if (!origin || corsOrigins.length === 0 || corsOrigins.includes(origin)) {
+      if (isAllowedOrigin(origin)) {
         callback(null, true);
         return;
       }
@@ -141,9 +181,10 @@ const io = new Server(server, {
   },
 });
 
+app.set("trust proxy", 1);
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || corsOrigins.length === 0 || corsOrigins.includes(origin)) {
+    if (isAllowedOrigin(origin)) {
       callback(null, true);
       return;
     }
@@ -155,12 +196,21 @@ app.use(cors({
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
+  res.status(200).json({
+    ok: true,
+    ready: state.ready,
+    booting: state.booting,
+    uptime: process.uptime(),
+    database: state.ready ? "ready" : "starting",
+    error: state.lastError ? state.lastError.message : null,
+  });
+});
+
+app.get("/ready", (_req, res) => {
   const status = state.ready ? 200 : 503;
   res.status(status).json({
     ok: state.ready,
     booting: state.booting,
-    uptime: process.uptime(),
-    database: state.ready ? "ready" : "starting",
     error: state.lastError ? state.lastError.message : null,
   });
 });
@@ -1692,8 +1742,8 @@ async function start() {
     corsOrigins: corsOrigins.length > 0 ? corsOrigins : ["*"],
   });
 
-  server.listen(process.env.PORT || 5000, HOST, () => {
-    console.log(`[startup] HTTP server listening on ${HOST}:${process.env.PORT || 5000}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`[startup] HTTP server listening on ${HOST}:${PORT}`);
   });
 
   bootstrapDatabase().catch((error) => {

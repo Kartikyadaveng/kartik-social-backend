@@ -1,7 +1,13 @@
 {
   "name": "spark-app-backend",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
+    "dev": "node server.js",
+    "build": "node -e \"console.log('Backend has no build step')\"",
     "migrate": "node migrate.js",
+    "seed:demo": "node scripts/seedDemoUser.js",
     "start": "node server.js",
     "start:prod": "node server.js"
   },
